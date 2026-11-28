@@ -95,10 +95,71 @@ where
     let _key_cleanup = KeyCleanup(key_dir.clone());
     std::fs::create_dir_all(&key_dir).expect("e2ee key dir");
     std::env::set_var("TINYSERVER_E2EE_KEY_FILE", key_dir.join("key"));
-    connection
-        .execute(format!("CREATE DATABASE {name}").as_str())
-        .await
-        .expect("create test database");
+    let template_db = std::env::var("TEST_TEMPLATE_DB")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+
+    let mut migrated = Ok(());
+    if let Some(ref template) = template_db {
+        // Serialize template init and cloning via a session advisory lock (~15ms per clone).
+        sqlx::query("SELECT pg_advisory_lock(84729101)")
+            .execute(&mut connection)
+            .await
+            .expect("acquire template advisory lock");
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
+                .bind(template)
+                .fetch_one(&mut connection)
+                .await
+                .expect("check template database");
+        if !exists {
+            connection
+                .execute(format!("CREATE DATABASE {template}").as_str())
+                .await
+                .expect("create template database");
+            let tpl_owner = PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(admin.clone().database(template))
+                .await
+                .expect("template owner pool");
+            migrated = db::migrate(&tpl_owner).await;
+            if migrated.is_ok() {
+                sqlx::query("UPDATE server_settings SET e2ee_commit_batch_secs = 0")
+                    .execute(&tpl_owner)
+                    .await
+                    .expect("commit batching off in template");
+            }
+            tpl_owner.close().await;
+            let _ = sqlx::query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE datname = $1 AND usename = current_user AND pid <> pg_backend_pid()",
+            )
+            .bind(template)
+            .execute(&mut connection)
+            .await;
+        }
+        if migrated.is_ok() {
+            for attempt in 1..=10 {
+                match connection
+                    .execute(format!("CREATE DATABASE {name} TEMPLATE {template}").as_str())
+                    .await
+                {
+                    Ok(_) => break,
+                    Err(_) if attempt < 10 => tokio::time::sleep(Duration::from_millis(50)).await,
+                    Err(e) => panic!("create test database from template: {e}"),
+                }
+            }
+        }
+        let _ = sqlx::query("SELECT pg_advisory_unlock(84729101)")
+            .execute(&mut connection)
+            .await;
+    } else {
+        connection
+            .execute(format!("CREATE DATABASE {name}").as_str())
+            .await
+            .expect("create test database");
+    }
 
     let owner = PgPoolOptions::new()
         .max_connections(4)
@@ -111,13 +172,15 @@ where
         .await
         .expect("runtime pool");
 
-    let migrated = db::migrate(&owner).await;
-    if migrated.is_ok() {
-        // The column default waits 30 seconds. The suite signs proposals as soon as it asks.
-        sqlx::query("UPDATE server_settings SET e2ee_commit_batch_secs = 0")
-            .execute(&owner)
-            .await
-            .expect("commit batching off in tests");
+    if template_db.is_none() {
+        migrated = db::migrate(&owner).await;
+        if migrated.is_ok() {
+            // The column default waits 30 seconds. The suite signs proposals as soon as it asks.
+            sqlx::query("UPDATE server_settings SET e2ee_commit_batch_secs = 0")
+                .execute(&owner)
+                .await
+                .expect("commit batching off in tests");
+        }
     }
     let outcome = match migrated {
         Ok(()) => Some(

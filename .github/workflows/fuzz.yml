@@ -1,0 +1,83 @@
+# The cargo-fuzz targets in fuzz/, built on nightly. Runs in its own workflow so fuzzing never
+# blocks main CI or rapid server deploys.
+
+name: fuzz
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: fuzz-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 300 || 30 }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Toolchain
+        run: rustup toolchain install nightly-2026-10-01 --profile minimal
+
+      - name: Restore cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-fuzz
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            fuzz/target/
+          key: fuzz-${{ runner.os }}-nightly-2026-10-01-${{ hashFiles('fuzz/Cargo.lock', 'crates/*/Cargo.toml') }}
+          restore-keys: fuzz-${{ runner.os }}-nightly-2026-10-01-
+
+      - name: cargo-fuzz
+        run: |
+          cargo fuzz --version 2>/dev/null | grep -qx 'cargo-fuzz 0.13.2' ||
+            cargo install cargo-fuzz --locked --force --version 0.13.2
+
+      - name: Build
+        run: cargo +nightly-2026-10-01 fuzz build
+
+      - name: Save cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-fuzz
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            fuzz/target/
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Run
+        run: |
+          for target in $(cargo +nightly-2026-10-01 fuzz list); do
+            mkdir -p fuzz/corpus/$target
+            seeds=fuzz/seeds/$target
+            [ -d "$seeds" ] || seeds=
+            cargo +nightly-2026-10-01 fuzz run $target fuzz/corpus/$target $seeds -- -max_total_time=$FUZZ_SECONDS
+          done
+
+      - name: Crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
