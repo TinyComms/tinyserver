@@ -56,7 +56,7 @@ jobs:
           PGDATA="/dev/shm/pgdata-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "PGDATA=$PGDATA" >> "$GITHUB_ENV"
           rm -rf "$PGDATA"
-          initdb -D "$PGDATA" -U postgres --auth=trust --no-sync >/dev/null
+          initdb -D "$PGDATA" -U postgres --encoding=UTF8 --locale=C.UTF-8 --auth=trust --no-sync >/dev/null
           pg_ctl -D "$PGDATA" -l "$PGDATA/postgres.log" \
             -o "-k $PGDATA -h 127.0.0.1 -p 5432 -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=200" \
             start
