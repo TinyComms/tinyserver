@@ -1,0 +1,10 @@
+{
+  "id": "device-transfer",
+  "title": "A signed-in device hands a new device its own PKCE-bound session, and the two relay opaque transfer frames and a blob through a 5-minute capability mailbox",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": ["server", "isolated-postgres", "two-sessions"],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "API component integration, not native-client certification",
+  "native_client_proof": "pending tinyclient transfer engine (LAN, relay and TNYT1 transports) and installed-app proof"
+}

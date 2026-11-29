@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::io::SeekFrom;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -403,6 +403,18 @@ async fn write_archive(name: &str, length: u64, body: Body) -> Result<(), Error>
     else {
         return Err(Error::Unavailable);
     };
+    write_stream(&part, &path, length, body).await
+}
+
+/// Streams `body` to `part`, then renames it to `path` once exactly `length` bytes are on disk.
+/// A body longer or shorter than declared is refused; the caller deletes what was written. Also
+/// the transfer relay's blob upload.
+pub(crate) async fn write_stream(
+    part: &FsPath,
+    path: &FsPath,
+    length: u64,
+    body: Body,
+) -> Result<(), Error> {
     if let Some(dir) = part.parent() {
         tokio::fs::create_dir_all(dir)
             .await
@@ -412,7 +424,7 @@ async fn write_archive(name: &str, length: u64, body: Body) -> Result<(), Error>
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut file = options.open(&part).await.map_err(|_| Error::Unavailable)?;
+    let mut file = options.open(part).await.map_err(|_| Error::Unavailable)?;
     let mut written: u64 = 0;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
@@ -433,7 +445,7 @@ async fn write_archive(name: &str, length: u64, body: Body) -> Result<(), Error>
     file.sync_all().await.map_err(|_| Error::Unavailable)?;
     drop(file);
     // A link deleted mid-upload has taken the partial file with it.
-    tokio::fs::rename(&part, &path)
+    tokio::fs::rename(part, path)
         .await
         .map_err(|_| Error::NotFound)
 }
@@ -459,13 +471,23 @@ async fn serve_archive(
     let id = link_id(id).ok_or(Error::NotFound)?;
     let stored = db::link_archive(pool, caller, &id).await.map_err(lift)?;
     let path: PathBuf = db::link_archive_path(&stored.name).ok_or(Error::NotFound)?;
-    let mut file = tokio::fs::File::open(&path)
+    let file = tokio::fs::File::open(&path)
         .await
         .map_err(|_| Error::NotFound)?;
     let total = file.metadata().await.map_err(|_| Error::NotFound)?.len();
     if total != stored.bytes {
         return Err(Error::NotFound);
     }
+    ranged(file, total, headers).await
+}
+
+/// A file `total` bytes long as a response: whole, or the one byte range the request asks for.
+/// Also the transfer relay's blob download.
+pub(crate) async fn ranged(
+    mut file: tokio::fs::File,
+    total: u64,
+    headers: &HeaderMap,
+) -> Result<Response, Error> {
     let range = headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())

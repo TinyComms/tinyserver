@@ -834,6 +834,8 @@ pub async fn remove_member(
         .execute(&mut *tx)
         .await
         .map_err(from_sql)?;
+    // A handoff grant or a transfer rendezvous in flight goes with the membership.
+    let blobs = crate::transfer::revoke_user_transfers(&mut tx, user_id).await?;
     emit(
         &mut tx,
         "member.removed",
@@ -841,6 +843,7 @@ pub async fn remove_member(
     )
     .await?;
     tx.commit().await.map_err(from_sql)?;
+    crate::transfer::remove_transfer_blobs(&blobs);
     Ok(())
 }
 

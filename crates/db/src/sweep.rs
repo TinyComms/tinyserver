@@ -5,6 +5,8 @@
 //! Device links go when they expire; their archive files an hour later, and any archive file no
 //! row names (a crash mid-upload, a deleted account) on the next sweep, the first of which runs
 //! at start.
+//! Device handoff grants and transfer rendezvous go when they expire, with their blob files; a
+//! blob file no row names goes on the next sweep.
 //! Messages in a self conversation go once older than `e2ee_self_ttl_secs` (7 days), with the
 //! sealed files attached to them.
 
@@ -27,6 +29,8 @@ pub struct Swept {
     pub reports: i64,
     /// Device link archive files deleted: expired, or named by no row.
     pub link_archives: i64,
+    /// Device transfer blob files deleted: expired, or named by no row.
+    pub transfer_blobs: i64,
 }
 
 impl Swept {
@@ -39,6 +43,7 @@ impl Swept {
             + self.attachments
             + self.reports
             + self.link_archives
+            + self.transfer_blobs
     }
 }
 
@@ -63,6 +68,7 @@ pub async fn sweep(pool: &PgPool) -> Result<Swept, DbError> {
     // Not counted either: a self conversation is one person's devices talking to each other.
     crate::e2ee::sweep_self(pool).await?;
     let link_archives = crate::link::sweep_links(pool).await?;
+    let transfer_blobs = crate::transfer::sweep_transfers(pool).await?;
     Ok(Swept {
         sessions,
         invites,
@@ -72,5 +78,6 @@ pub async fn sweep(pool: &PgPool) -> Result<Swept, DbError> {
         attachments,
         reports,
         link_archives,
+        transfer_blobs,
     })
 }

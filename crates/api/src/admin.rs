@@ -46,6 +46,8 @@ pub const FEATURES: &[&str] = &[
     "threads",
     "groups",
     "group_calls",
+    "device_handoff",
+    "transfer_relay",
 ];
 
 #[derive(Clone, Copy)]
@@ -107,6 +109,13 @@ struct Capabilities {
     sticker_max_px: i32,
     /// Multi-stream video receive capability: how many recvonly video lines a client may offer.
     multi_video: MultiVideo,
+    /// Whether a signed-in device may hand a new device a session right now: the owner's switch.
+    /// `device_handoff` in `features` says the server has the routes at all.
+    device_handoff: bool,
+    /// The server relays device transfers (`/v1/transfer`). Also in `features`.
+    transfer_relay: bool,
+    /// The largest blob one transfer rendezvous may carry, in bytes.
+    transfer_relay_max: i64,
 }
 
 async fn capabilities(
@@ -122,6 +131,9 @@ async fn capabilities(
     let mode = db::e2ee_text_mode(&pool).await.map_err(unavailable)?;
     let archive_max = db::link_archive_max(&pool).await.map_err(unavailable)?;
     let self_ttl = db::self_ttl_secs(&pool).await.map_err(unavailable)?;
+    let handoff = db::device_handoff_enabled(&pool)
+        .await
+        .map_err(unavailable)?;
     Ok(Json(Capabilities {
         version: env!("CARGO_PKG_VERSION"),
         features: FEATURES,
@@ -136,6 +148,9 @@ async fn capabilities(
         sticker_max_bytes: db::STICKER_MAX_BYTES,
         sticker_max_px: db::STICKER_MAX_PX,
         multi_video: MultiVideo { max_slots },
+        device_handoff: handoff,
+        transfer_relay: true,
+        transfer_relay_max: archive_max,
     }))
 }
 

@@ -1,6 +1,6 @@
 //! HTTP surface. Health, sign-in, session, account, server settings, roles, rooms, people,
-//! invites, bans, messages, end-to-end encrypted text, device linking, the audit log, and the
-//! live socket.
+//! invites, bans, messages, end-to-end encrypted text, device linking, device transfer, the
+//! audit log, and the live socket.
 //! Call media does not enter this crate; it talks to `sfu` over channels.
 
 mod account;
@@ -25,6 +25,7 @@ mod reports;
 mod scan_clamd;
 mod session;
 mod setup;
+mod transfer;
 mod turn_api;
 
 #[cfg(feature = "fuzz")]
@@ -67,6 +68,9 @@ fn build(pool: PgPool, live: Option<Live>, sign_in: Option<SignIn>) -> Router {
     let public_url = sign_in
         .as_ref()
         .map_or_else(String::new, |sign_in| sign_in.public_url().to_string());
+    // A session a device handoff opens lasts as long as one sign-in opens. Without `sign_in`
+    // (tests), what `db::open_session` gives.
+    let session_days = sign_in.as_ref().map_or(30, SignIn::session_days);
     let max_video_slots = live
         .as_ref()
         .and_then(Live::video_slots)
@@ -85,7 +89,8 @@ fn build(pool: PgPool, live: Option<Live>, sign_in: Option<SignIn>) -> Router {
         .merge(emoji::routes())
         .merge(reports::routes())
         .merge(e2ee_text::routes())
-        .merge(e2ee_link::routes());
+        .merge(e2ee_link::routes())
+        .merge(transfer::routes(session_days));
     if let Some(live) = live {
         routes = routes.merge(live::routes(live));
     }
@@ -104,6 +109,7 @@ fn build(pool: PgPool, live: Option<Live>, sign_in: Option<SignIn>) -> Router {
         .layer(Extension(installed_engine()))
         .layer(Extension(Arc::new(e2ee_text::Server::default())))
         .layer(Extension(Arc::new(e2ee_link::Links::default())))
+        .layer(Extension(Arc::new(transfer::Transfers::default())))
         .with_state(pool)
 }
 

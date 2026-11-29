@@ -784,6 +784,7 @@ async fn sweep_every(pool: PgPool, period: Duration) {
                 logins = swept.logins,
                 reports = swept.reports,
                 link_archives = swept.link_archives,
+                transfer_blobs = swept.transfer_blobs,
                 "expired rows deleted"
             ),
             Ok(_) => {}

@@ -73,6 +73,8 @@ pub async fn ban(
         .await
         .map_err(from_sql)?;
     let ban = ban_from(&row)?;
+    // A handoff grant or a transfer rendezvous in flight goes with the membership.
+    let blobs = crate::transfer::revoke_user_transfers(&mut tx, &user_id).await?;
     emit(
         &mut tx,
         "member.banned",
@@ -88,6 +90,7 @@ pub async fn ban(
         .await?;
     }
     tx.commit().await.map_err(from_sql)?;
+    crate::transfer::remove_transfer_blobs(&blobs);
     Ok(ban)
 }
 

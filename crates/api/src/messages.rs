@@ -264,6 +264,7 @@ pub(crate) enum Error {
     BlockLimit,
     EmojiLimit,
     NameTaken,
+    HandoffDisabled,
 }
 
 impl IntoResponse for Error {
@@ -306,6 +307,7 @@ impl IntoResponse for Error {
             Self::PinLimit => (StatusCode::CONFLICT, "pin_limit"),
             Self::BlockLimit => (StatusCode::CONFLICT, "block_limit"),
             Self::EmojiLimit => (StatusCode::CONFLICT, "emoji_limit"),
+            Self::HandoffDisabled => (StatusCode::FORBIDDEN, "handoff_disabled"),
             Self::NameTaken => (StatusCode::CONFLICT, "name_taken"),
         };
         (status, Json(ErrorBody { error })).into_response()
@@ -351,6 +353,7 @@ pub(crate) fn message_reason(error: &Error) -> &'static str {
         Error::BlockLimit => "block_limit",
         Error::EmojiLimit => "emoji_limit",
         Error::NameTaken => "name_taken",
+        Error::HandoffDisabled => "handoff_disabled",
     }
 }
 
@@ -402,6 +405,7 @@ pub(crate) fn lift(error: MessageError) -> Error {
         MessageError::BlockLimit => Error::BlockLimit,
         MessageError::EmojiLimit => Error::EmojiLimit,
         MessageError::NameTaken => Error::NameTaken,
+        MessageError::HandoffDisabled => Error::HandoffDisabled,
         MessageError::Store(error) => {
             tracing::warn!(%error, "attachment store failed");
             Error::Unavailable

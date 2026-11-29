@@ -1,6 +1,7 @@
 //! First-run setup. After the owner signs in for the first time, a client asks `GET /v1/setup`
 //! and offers the choices it describes; `PUT /v1/setup` applies them. The same two routes change
-//! the choices later.
+//! the choices later. `PATCH /v1/setup` is the same as `PUT`; a body with only `device_handoff`
+//! flips that switch without marking setup done.
 //!
 //! The server writes the outline itself, so a client shows what the server will really do and
 //! has no copy of its own to keep in step. Owners only: these choices say what the community
@@ -54,7 +55,7 @@ impl Deployment {
 
 pub fn routes(deployment: Deployment, public_url: String) -> Router<PgPool> {
     Router::new()
-        .route("/v1/setup", get(show).put(apply))
+        .route("/v1/setup", get(show).put(apply).patch(apply))
         .route("/v1/setup/claim-links", post(claim_links))
         .layer(Extension(deployment))
         .layer(Extension(PublicUrl(public_url)))
@@ -195,6 +196,10 @@ async fn show(
     let caller = caller(&pool, &headers).await?;
     let state = db::setup_state(&pool, &caller).await?;
     let members = db::setup_members(&pool, &caller).await?;
+    let device_handoff = db::device_handoff_enabled(&pool).await.map_err(|error| {
+        tracing::warn!(%error, "device handoff setting not read");
+        SetupFailure::Api(ApiError::Unavailable)
+    })?;
     Ok(Json(json!({
         "needed": state.completed_at.is_none(),
         "completed_at": state.completed_at,
@@ -212,6 +217,9 @@ async fn show(
         "presets": presets(),
         "choices": choices(&deployment),
         "always": always(),
+        // Whether a signed-in device may hand a new device a session. On unless the owner turned
+        // it off; independent of the presets.
+        "device_handoff": device_handoff,
     })))
 }
 
@@ -234,6 +242,9 @@ struct ApplyBody {
     /// Choose passkeys only although some members have no passkey yet.
     #[serde(default)]
     allow_lockout: bool,
+    /// Allow or refuse device handoff. Turning it off ends every grant in flight.
+    #[serde(default)]
+    device_handoff: Option<bool>,
 }
 
 impl ApplyBody {
@@ -244,6 +255,7 @@ impl ApplyBody {
         change.sign_in_methods = self.sign_in_methods.or(change.sign_in_methods);
         change.erase_emails = self.erase_emails;
         change.allow_lockout = self.allow_lockout;
+        change.device_handoff = self.device_handoff;
         change
     }
 }
@@ -262,6 +274,7 @@ async fn apply(
         provider_profile = applied.settings.provider_profile.as_str(),
         activity_visibility = applied.settings.activity_visibility.as_str(),
         sign_in_methods = applied.settings.sign_in_methods.as_str(),
+        device_handoff = applied.settings.device_handoff,
         emails_erased = applied.emails_erased,
         last_seen_cleared = applied.last_seen_cleared,
         "setup applied"
@@ -396,6 +409,24 @@ mod tests {
         assert_eq!(change.provider_profile, Some(ProviderProfile::None));
         assert_eq!(change.activity_visibility, Some(ActivityVisibility::Nobody));
         assert_eq!(change.sign_in_methods, Some(SignInMethods::Any));
+    }
+
+    #[test]
+    fn the_handoff_switch_rides_alone_or_with_the_choices() {
+        let body: ApplyBody =
+            serde_json::from_value(json!({ "device_handoff": false })).expect("body");
+        let change = body.change();
+        assert_eq!(change.device_handoff, Some(false));
+        assert!(change.only_device_handoff());
+        let body: ApplyBody =
+            serde_json::from_value(json!({ "preset": "privacy", "device_handoff": true }))
+                .expect("body");
+        let change = body.change();
+        assert_eq!(change.device_handoff, Some(true));
+        assert_eq!(change.sign_in_methods, Some(SignInMethods::Passkey));
+        assert!(!change.only_device_handoff());
+        // Not a boolean is not a body.
+        assert!(serde_json::from_value::<ApplyBody>(json!({ "device_handoff": "no" })).is_err());
     }
 
     #[test]

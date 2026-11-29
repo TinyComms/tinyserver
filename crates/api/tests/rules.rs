@@ -148,6 +148,7 @@ async fn the_sweep_deletes_expired_rows_and_keeps_accepted_invites() {
                 attachments: 0,
                 reports: 0,
                 link_archives: 0,
+                transfer_blobs: 0,
             }
         );
         let left: (i64, i64, i64, i64, i64) = sqlx::query_as(
