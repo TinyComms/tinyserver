@@ -1,12 +1,11 @@
-# Format, lint, and test. The integration tests run against Postgres 17 with the same
-# app_owner and app_runtime roles that docker/postgres/init/01-roles.sh makes in production.
+# Format, lint, and test on TinyComms self-hosted Linux runners (atomicstudio).
+# Integration tests run against an ephemeral tmpfs Postgres 17 instance inside the runner
+# container with the same app_owner and app_runtime roles as production.
 # On main, check and image build in parallel so ghcr.io/tinycomms/tinyserver:<sha> is ready
-# as soon as checks go green, and :main is promoted only after check passes.
+# in ~1-2 minutes, and :main is promoted only after check passes.
 
 name: ci
 
-# Changes to docs alone run nothing. main has no required status checks, so a skipped run does
-# not hold up a merge; if it ever gets them, take these filters out.
 on:
   push:
     branches: [main]
@@ -15,11 +14,11 @@ on:
     paths-ignore: ["docs/**", "**/*.md"]
   workflow_dispatch:
 
-# A new push to a branch or pull request cancels the run still going for the one before. On main
-# every run finishes, because each one may publish an image.
+# Cancel superseded runs on every ref including main so rapid merges never serialize behind
+# stale builds or stale image pushes.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -28,62 +27,40 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_TARGET_DIR: /home/runner/target
+  CARGO_BUILD_JOBS: "12"
+  RUSTFLAGS: "-C linker-features=-lld -C link-arg=-fuse-ld=mold"
 
 jobs:
   check:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: tinyserver
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d tinyserver"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyserver]
     env:
-      TEST_DATABASE_URL_MIGRATE: postgres://app_owner:app_owner@localhost:5432/tinyserver?sslmode=disable
-      TEST_DATABASE_URL: postgres://app_runtime:app_runtime@localhost:5432/tinyserver?sslmode=disable
+      TEST_DATABASE_URL_MIGRATE: postgres://app_owner:app_owner@127.0.0.1:5432/tinyserver?sslmode=disable
+      TEST_DATABASE_URL: postgres://app_runtime:app_runtime@127.0.0.1:5432/tinyserver?sslmode=disable
       TEST_TEMPLATE_DB: tinyserver_test_template
     steps:
       - uses: actions/checkout@v5
 
-      - name: Toolchain
-        run: rustup component add rustfmt clippy
-
-      # Before the cache, which takes a few seconds to restore, so a formatting mistake fails fast.
       - name: Format
         run: cargo fmt --all --check
 
-      # Saved from main only. cache-all-crates keeps unchanged workspace crates warm across runs.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-rust
-          cache-all-crates: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - uses: taiki-e/install-action@nextest
-
-      - name: Database roles & fast CI tuning
+      - name: Start ephemeral tmpfs Postgres 17
         env:
-          PGHOST: localhost
-          PGPASSWORD: postgres
+          PGHOST: 127.0.0.1
           POSTGRES_USER: postgres
           POSTGRES_DB: tinyserver
           APP_OWNER_PASSWORD: app_owner
           APP_RUNTIME_PASSWORD: app_runtime
         run: |
-          command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
-          psql -U postgres -d tinyserver -v ON_ERROR_STOP=1 \
-            -c "ALTER SYSTEM SET fsync = off;" \
-            -c "ALTER SYSTEM SET synchronous_commit = off;" \
-            -c "ALTER SYSTEM SET full_page_writes = off;" \
-            -c "SELECT pg_reload_conf();"
+          set -euo pipefail
+          PGDATA="/dev/shm/pgdata-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "PGDATA=$PGDATA" >> "$GITHUB_ENV"
+          rm -rf "$PGDATA"
+          initdb -D "$PGDATA" -U postgres --encoding=UTF8 --locale=C.UTF-8 --auth=trust --no-sync >/dev/null
+          pg_ctl -D "$PGDATA" -l "$PGDATA/postgres.log" \
+            -o "-k $PGDATA -h 127.0.0.1 -p 5432 -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=200" \
+            start
+          createdb -h 127.0.0.1 -U postgres tinyserver
           sh docker/postgres/init/01-roles.sh
 
       - name: Clippy
@@ -92,9 +69,14 @@ jobs:
       - name: Build tests
         run: cargo nextest run --profile ci --no-run
 
-      # A process per test, cloning from the pre-migrated TEST_TEMPLATE_DB (~15ms/test).
       - name: Test
         run: cargo nextest run --profile ci
+
+      - name: Stop ephemeral Postgres
+        if: always() && env.PGDATA != ''
+        run: |
+          pg_ctl -D "$PGDATA" -m immediate stop || true
+          rm -rf "$PGDATA"
 
   # Runs in parallel with check on main so ghcr.io/tinycomms/tinyserver:<sha> is ready immediately.
   # Does not move the :main tag until tag-main runs after check passes.
@@ -111,7 +93,7 @@ jobs:
   tag-main:
     needs: [check, image]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyserver]
     permissions:
       contents: read
       packages: write

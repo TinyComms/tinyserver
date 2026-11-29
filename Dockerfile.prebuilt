@@ -1,0 +1,12 @@
+# Fast CI image wrapper: packs a natively compiled tinyserver binary (built on ubuntu:22.04
+# glibc 2.35 with sccache + mold) into debian:bookworm-slim (glibc 2.36).
+# Build context is a staging dir containing tinyserver + entrypoint.sh (see image.yml).
+# The standalone multi-stage Dockerfile remains the canonical build for local / atomicstudio fallback.
+FROM debian:bookworm-slim
+RUN useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin tinyserver
+COPY tinyserver /usr/local/bin/tinyserver
+COPY entrypoint.sh /usr/local/bin/tinyserver-entry
+RUN chmod 755 /usr/local/bin/tinyserver-entry /usr/local/bin/tinyserver
+USER 10001:10001
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/tinyserver-entry"]

@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   pr-gate:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyserver]
     timeout-minutes: 5
     steps:
       # The base, not the branch: a pull request that edits the gate is judged by the gate it

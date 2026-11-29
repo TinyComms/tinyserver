@@ -23,7 +23,7 @@ env:
 
 jobs:
   fuzz:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyserver]
     timeout-minutes: 60
     env:
       FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 300 || 30 }}
@@ -31,20 +31,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Toolchain
-        run: rustup toolchain install nightly-2026-10-01 --profile minimal
-
-      - name: Restore cache
-        id: cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/bin/cargo-fuzz
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            fuzz/target/
-          key: fuzz-${{ runner.os }}-nightly-2026-10-01-${{ hashFiles('fuzz/Cargo.lock', 'crates/*/Cargo.toml') }}
-          restore-keys: fuzz-${{ runner.os }}-nightly-2026-10-01-
+        run: rustup toolchain list | grep -q '^nightly-2026-10-01' || rustup toolchain install nightly-2026-10-01 --profile minimal
 
       - name: cargo-fuzz
         run: |
@@ -53,18 +40,6 @@ jobs:
 
       - name: Build
         run: cargo +nightly-2026-10-01 fuzz build
-
-      - name: Save cache
-        if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cargo/bin/cargo-fuzz
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            fuzz/target/
-          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Run
         run: |
