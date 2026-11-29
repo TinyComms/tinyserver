@@ -33,6 +33,7 @@ pub(crate) fn request_id() -> String {
 fn is_send(method: &Method, route: &str) -> bool {
     method != Method::GET
         && !route.starts_with("/v1/e2ee/links")
+        && !route.starts_with("/v1/transfer")
         && (route == "/v1/media"
             || route.ends_with("/messages")
             || route.starts_with("/v1/messages/")
@@ -96,6 +97,7 @@ mod tests {
         assert!(is_send(&Method::POST, "/v1/media"));
         assert!(!is_send(&Method::GET, "/v1/conversations/{id}/messages"));
         assert!(!is_send(&Method::POST, "/v1/e2ee/links/{id}/messages"));
+        assert!(!is_send(&Method::POST, "/v1/transfer/{token}/messages"));
         assert!(!is_send(&Method::POST, "/v1/channels"));
     }
 

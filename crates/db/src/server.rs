@@ -60,6 +60,9 @@ pub struct ServerSettings {
     /// When true, encrypted channels with the same viewers share one MLS group. Default false:
     /// a group id is the conversation id.
     pub e2ee_audience_groups: bool,
+    /// Whether a signed-in device may hand a new device a session (`POST /v1/auth/device-handoff`).
+    /// Owners change it through setup. Default true.
+    pub device_handoff: bool,
 }
 
 /// `None` leaves a field as it is. The room ids take `Some(None)` to clear.
@@ -136,7 +139,8 @@ fn settings_select() -> String {
                 provider_profile, activity_visibility, sign_in_methods,
                 to_char(setup_completed_at AT TIME ZONE 'UTC', '{STAMP}'),
                 to_char(created_at AT TIME ZONE 'UTC', '{STAMP}'), e2ee_text,
-                e2ee_group_devices_max, e2ee_commit_batch_secs, e2ee_audience_groups
+                e2ee_group_devices_max, e2ee_commit_batch_secs, e2ee_audience_groups,
+                device_handoff
          FROM server_settings"
     )
 }
@@ -716,6 +720,7 @@ fn settings_from(row: &PgRow) -> Result<ServerSettings, CommunityError> {
         e2ee_group_devices_max: row.try_get(16).map_err(from_sql)?,
         e2ee_commit_batch_secs: row.try_get(17).map_err(from_sql)?,
         e2ee_audience_groups: row.try_get(18).map_err(from_sql)?,
+        device_handoff: row.try_get(19).map_err(from_sql)?,
     })
 }
 

@@ -230,9 +230,21 @@ pub struct SetupChange {
     /// Choose passkeys only (or a provider only) although some members have no such sign-in
     /// yet: they cannot sign in until the owner gives them a claim link.
     pub allow_lockout: bool,
+    /// Turn device handoff on or off. Turning it off ends every grant in flight.
+    pub device_handoff: Option<bool>,
 }
 
 impl SetupChange {
+    /// True when the change does nothing but set the device handoff switch. Such a change does
+    /// not mark setup done, and is audited only as `setup.device_handoff`.
+    pub fn only_device_handoff(&self) -> bool {
+        self.device_handoff.is_some()
+            && Self {
+                device_handoff: None,
+                ..*self
+            } == Self::default()
+    }
+
     pub fn preset(preset: Preset) -> Self {
         let posture = preset.posture();
         Self {
@@ -432,7 +444,8 @@ pub async fn sign_in_standing(pool: &PgPool) -> Result<SignInStanding, DbError> 
 
 /// Owners only. Applies the choices and marks setup done, in one transaction, audited as
 /// `setup.apply` with the choices and the counts, never a name or an address. Applying again
-/// later changes the choices the same way.
+/// later changes the choices the same way. The device handoff switch is audited on its own as
+/// `setup.device_handoff`; a change of that switch alone does not mark setup done.
 pub async fn apply_setup(
     pool: &PgPool,
     caller: &Caller,
@@ -440,6 +453,23 @@ pub async fn apply_setup(
     providers: bool,
 ) -> Result<Applied, SetupError> {
     let mut tx = scope(pool, caller).await?;
+    if let Some(enabled) = change.device_handoff {
+        sqlx::query("SELECT app_setup_device_handoff($1)")
+            .bind(enabled)
+            .execute(&mut *tx)
+            .await
+            .map_err(classify)?;
+    }
+    if change.only_device_handoff() {
+        let settings = settings_in(&mut tx).await?;
+        emit(&mut tx, "server.updated", json!({ "server": settings })).await?;
+        tx.commit().await.map_err(from_sql)?;
+        return Ok(Applied {
+            settings,
+            emails_erased: 0,
+            last_seen_cleared: 0,
+        });
+    }
     let (emails_erased, last_seen_cleared): (i32, i32) = sqlx::query_as(
         "SELECT emails_erased, last_seen_cleared
          FROM app_setup_apply($1, $2, $3, $4, $5, $6)",
@@ -542,5 +572,23 @@ mod tests {
         assert_eq!(change.activity_visibility, Some(ActivityVisibility::Nobody));
         assert_eq!(change.sign_in_methods, Some(SignInMethods::Passkey));
         assert!(!change.erase_emails && !change.allow_lockout);
+        assert_eq!(change.device_handoff, None);
+        assert!(!change.only_device_handoff());
+    }
+
+    #[test]
+    fn only_the_handoff_switch_is_a_change_of_its_own() {
+        assert!(!SetupChange::default().only_device_handoff());
+        let switch = SetupChange {
+            device_handoff: Some(false),
+            ..SetupChange::default()
+        };
+        assert!(switch.only_device_handoff());
+        let both = SetupChange {
+            device_handoff: Some(true),
+            erase_emails: true,
+            ..SetupChange::default()
+        };
+        assert!(!both.only_device_handoff());
     }
 }

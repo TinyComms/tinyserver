@@ -199,6 +199,8 @@ pub async fn close_all_sessions(pool: &PgPool, caller: &Caller) -> Result<u64, C
         .await
         .map_err(from_sql)?
         .rows_affected();
+    // A handoff grant or a transfer rendezvous in flight goes with the sessions.
+    let blobs = crate::transfer::revoke_user_transfers(&mut tx, &caller.user_id).await?;
     audit(
         &mut tx,
         "session.close_all",
@@ -208,6 +210,7 @@ pub async fn close_all_sessions(pool: &PgPool, caller: &Caller) -> Result<u64, C
     .await?;
     session_ended(&mut tx, &caller.user_id).await?;
     tx.commit().await.map_err(from_sql)?;
+    crate::transfer::remove_transfer_blobs(&blobs);
     Ok(ended)
 }
 
@@ -220,6 +223,7 @@ pub async fn delete_account(pool: &PgPool, caller: &Caller) -> Result<(), Commun
         return Err(CommunityError::Forbidden);
     }
     let mut tx = scope(pool, caller).await?;
+    let blobs = crate::transfer::revoke_user_transfers(&mut tx, &caller.user_id).await?;
     let files: Vec<String> = sqlx::query_scalar("SELECT app_delete_account()")
         .fetch_one(&mut *tx)
         .await
@@ -232,6 +236,7 @@ pub async fn delete_account(pool: &PgPool, caller: &Caller) -> Result<(), Commun
     .await?;
     tx.commit().await.map_err(from_sql)?;
     crate::messages::remove_files(&files);
+    crate::transfer::remove_transfer_blobs(&blobs);
     Ok(())
 }
 

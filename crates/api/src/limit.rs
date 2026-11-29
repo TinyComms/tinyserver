@@ -1,5 +1,6 @@
 //! Caps the sign-in posts one client can make: each `start` stores a pending sign-in, each
-//! `token` tries a one-time code, and each `join` may ask the provider for a sign-up link.
+//! `token` tries a one-time code, each `join` may ask the provider for a sign-up link, and each
+//! device handoff `redeem` spends a grant.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -23,6 +24,8 @@ const WINDOW: Duration = Duration::from_secs(60);
 
 static START: LazyLock<Gate> = LazyLock::new(|| Gate::new(PER_KEY, GLOBAL, WINDOW));
 static TOKEN: LazyLock<Gate> = LazyLock::new(|| Gate::new(PER_KEY, GLOBAL, WINDOW));
+/// `POST /v1/auth/device-handoff/redeem`: as tight as `token`, which it stands beside.
+static HANDOFF: LazyLock<Gate> = LazyLock::new(|| Gate::new(PER_KEY, GLOBAL, WINDOW));
 /// Tighter: each try that gets through may make a sign-up link at the provider.
 static JOIN: LazyLock<Gate> = LazyLock::new(|| Gate::new(JOIN_PER_KEY, JOIN_GLOBAL, WINDOW));
 const JOIN_PER_KEY: usize = 3;
@@ -96,6 +99,7 @@ pub async fn guard(request: Request<Body>, next: Next) -> Response {
     let gate = match (request.method(), request.uri().path()) {
         (&Method::POST, "/v1/auth/start") => Some(&*START),
         (&Method::POST, "/v1/auth/token") => Some(&*TOKEN),
+        (&Method::POST, HANDOFF_REDEEM) => Some(&*HANDOFF),
         (&Method::POST, "/v1/auth/join") => Some(&*JOIN),
         (&Method::POST, path) => passkey_gate(path).map(|(gate, _)| gate),
         _ => None,
@@ -109,6 +113,7 @@ pub async fn guard(request: Request<Body>, next: Next) -> Response {
             let route = match request.uri().path() {
                 "/v1/auth/start" => "/v1/auth/start",
                 "/v1/auth/token" => "/v1/auth/token",
+                HANDOFF_REDEEM => HANDOFF_REDEEM,
                 "/v1/auth/join" => "/v1/auth/join",
                 path => passkey_gate(path).map_or("unknown", |(_, route)| route),
             };
@@ -126,7 +131,11 @@ pub async fn guard(request: Request<Body>, next: Next) -> Response {
     next.run(request).await
 }
 
-fn client_key(headers: &HeaderMap, peer: Option<IpAddr>) -> String {
+const HANDOFF_REDEEM: &str = "/v1/auth/device-handoff/redeem";
+
+/// The bucket a client is counted in, as every limit here counts it. The transfer relay counts
+/// the tokens a client gets wrong by it.
+pub(crate) fn client_key(headers: &HeaderMap, peer: Option<IpAddr>) -> String {
     let name = CLIENT_IP_HEADER.get_or_init(|| HeaderName::from_static(DEFAULT_CLIENT_IP_HEADER));
     client_key_by(headers, peer, name)
 }

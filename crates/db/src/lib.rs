@@ -30,6 +30,7 @@ mod server;
 mod session;
 mod setup;
 mod sweep;
+mod transfer;
 
 pub use account::{
     close_all_sessions, delete_account, delete_avatar, get_avatar, rename_me, set_avatar,
@@ -137,6 +138,16 @@ pub use setup::{
 };
 pub use sqlx::PgPool;
 pub use sweep::{sweep, Swept};
+pub use transfer::{
+    abort_transfer_blob, begin_transfer_blob, create_device_handoff, create_rendezvous,
+    delete_transfer_by_id, delete_transfer_by_token, device_handoff_enabled, finish_transfer_blob,
+    handoff_label, handoff_verifier_shaped, post_transfer_message, redeem_device_handoff,
+    remove_transfer_blob, sweep_transfers, transfer_blob, transfer_blob_part, transfer_blob_path,
+    transfer_messages, transfer_token_hash, HandoffError, HandoffIssued, HandoffReason,
+    HandoffRedeemed, Rendezvous, TransferBlob, TransferMessage, HANDOFF_LABEL_MAX,
+    HANDOFF_TTL_SECS, TRANSFER_ID_LEN, TRANSFER_MESSAGES_MAX, TRANSFER_MESSAGE_MAX,
+    TRANSFER_TTL_SECS,
+};
 
 use std::time::Duration;
 

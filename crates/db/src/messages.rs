@@ -128,6 +128,9 @@ pub enum MessageError {
     /// An emoji or sticker with this name already exists.
     #[error("name taken")]
     NameTaken,
+    /// The owner turned device handoff off.
+    #[error("handoff disabled")]
+    HandoffDisabled,
     #[error("could not store the upload: {0}")]
     Store(std::io::Error),
     #[error(transparent)]
@@ -1237,6 +1240,7 @@ pub(crate) fn message_sql(error: sqlx::Error) -> MessageError {
         "P0E23" => MessageError::PinLimit,
         "P0E24" => MessageError::BlockLimit,
         "P0E25" => MessageError::EmojiLimit,
+        "P0E26" => MessageError::HandoffDisabled,
         "23505" => MessageError::NameTaken,
         "P0002" | "22P02" => MessageError::NotFound,
         "22023" | "23514" | "23503" => MessageError::Invalid,
