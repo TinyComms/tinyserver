@@ -315,6 +315,18 @@ pub(crate) enum Out<'a> {
         direct_id: Option<&'a str>,
         user_ids: &'a [String],
     },
+    /// Who is currently watching this participant's screen share. Sent to the sharer's seat.
+    #[serde(rename = "call.share_viewers")]
+    CallShareViewers {
+        room_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        direct_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        group_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_id: Option<&'a str>,
+        user_ids: &'a [String],
+    },
     #[serde(rename = "call.ringing")]
     CallRinging {
         #[serde(flatten)]
@@ -629,6 +641,17 @@ mod tests {
         assert_eq!(
             slots.text(),
             r#"{"type":"call.slots","call_id":"c-1","audio":[],"video":{"mid":"2","user_id":"u","kind":"share"},"videos":[{"mid":"2","user_id":"u","kind":"share","layer":"share"},{"mid":"3","user_id":"v","kind":"camera","layer":"l"}]}"#
+        );
+        let viewers = Out::CallShareViewers {
+            room_id: "r",
+            direct_id: None,
+            group_id: None,
+            call_id: None,
+            user_ids: &["u1".to_owned(), "u2".to_owned()],
+        };
+        assert_eq!(
+            viewers.text(),
+            r#"{"type":"call.share_viewers","room_id":"r","user_ids":["u1","u2"]}"#
         );
     }
 

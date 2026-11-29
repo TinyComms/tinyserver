@@ -1,0 +1,10 @@
+{
+  "id": "share-viewers",
+  "title": "A screen sharer receives live call.share_viewers updates as peers watch and stop watching",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": [],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "server integration, not released-client or native GUI certification",
+  "native_client_proof": "matched by tinyclient branch t3/sound-effects-screen-viewer-cues (viewer cues + share HUD)"
+}

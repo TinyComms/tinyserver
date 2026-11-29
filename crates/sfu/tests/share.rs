@@ -219,3 +219,66 @@ async fn a_share_gives_way_to_a_camera_on_a_link_too_small_for_it() {
     sfu.video_is(&b.call_id, "a", VideoKind::Share).await;
     sees(&b, b'A').await;
 }
+
+#[tokio::test]
+async fn sharer_receives_live_viewer_list_as_peers_watch_and_leave() {
+    let mut sfu = start(config());
+    let a = join(&mut sfu, "r", "a", b'A').await;
+    let b = join(&mut sfu, "r", "b", b'B').await;
+    assert_eq!(sfu.share(&a, true).await, Ok(true));
+
+    let viewers = sfu
+        .wait_for(|event| match event {
+            sfu::Event::ShareViewers {
+                sharer_call_id,
+                user_ids,
+                ..
+            } if sharer_call_id == &a.call_id && user_ids == &["b"] => Some(user_ids.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(viewers, vec!["b"]);
+
+    // Second viewer joins -> sharer sees both b and c in join order.
+    let c = join(&mut sfu, "r", "c", b'C').await;
+    let viewers = sfu
+        .wait_for(|event| match event {
+            sfu::Event::ShareViewers {
+                sharer_call_id,
+                user_ids,
+                ..
+            } if sharer_call_id == &a.call_id && user_ids == &["b", "c"] => Some(user_ids.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(viewers, vec!["b", "c"]);
+
+    // b deafens -> drops from viewers list.
+    sfu.media.state(&b.call_id, false, true);
+    let viewers = sfu
+        .wait_for(|event| match event {
+            sfu::Event::ShareViewers {
+                sharer_call_id,
+                user_ids,
+                ..
+            } if sharer_call_id == &a.call_id && user_ids == &["c"] => Some(user_ids.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(viewers, vec!["c"]);
+
+    // Share stops -> viewers list clears.
+    assert_eq!(sfu.share(&a, false).await, Ok(false));
+    let viewers = sfu
+        .wait_for(|event| match event {
+            sfu::Event::ShareViewers {
+                sharer_call_id,
+                user_ids,
+                ..
+            } if sharer_call_id == &a.call_id && user_ids.is_empty() => Some(user_ids.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(viewers.is_empty());
+    drop(c);
+}

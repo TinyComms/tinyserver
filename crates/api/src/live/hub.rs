@@ -1977,6 +1977,40 @@ impl Hub {
                     people.to_seat(user_id, frame.clone());
                 }
             }
+            sfu::Event::ShareViewers {
+                room_id,
+                sharer_call_id,
+                user_ids,
+            } => {
+                let Some(sharer_user_id) = people.calls.holder(&sharer_call_id) else {
+                    return;
+                };
+                let (direct_id, group_id, group_call_id) = match super::call::room_kind(&room_id) {
+                    super::call::RoomKind::Group => {
+                        let Some((gid, cid, _)) = people.group_calls.meta_of_room(&room_id) else {
+                            return;
+                        };
+                        (None, Some(gid.to_string()), Some(cid.to_string()))
+                    }
+                    super::call::RoomKind::Direct => (
+                        people.rings.direct_of_room(&room_id).map(str::to_string),
+                        None,
+                        None,
+                    ),
+                    super::call::RoomKind::Room => (None, None, None),
+                };
+                let frame: Arc<str> = Arc::from(
+                    Out::CallShareViewers {
+                        room_id: &room_id,
+                        direct_id: direct_id.as_deref(),
+                        group_id: group_id.as_deref(),
+                        call_id: group_call_id.as_deref(),
+                        user_ids: &user_ids,
+                    }
+                    .text(),
+                );
+                people.to_seat(sharer_user_id, frame);
+            }
             sfu::Event::Left { call_id, lost } => {
                 people.slots.remove(&call_id);
                 let Some(user_id) = people.calls.holder(&call_id).map(str::to_string) else {
