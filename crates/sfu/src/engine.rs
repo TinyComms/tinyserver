@@ -406,6 +406,10 @@ struct Room {
     floor: Floor<PeerId>,
     /// Who holds the room's one share.
     sharer: Option<PeerId>,
+    /// Which sharer `share_viewers` was last reported for.
+    share_viewers_for: Option<PeerId>,
+    /// Last reported viewer `user_id`s for the active share, in room join order.
+    share_viewers: Vec<String>,
 }
 
 impl Default for Room {
@@ -415,6 +419,8 @@ impl Default for Room {
             announced: Announced::default(),
             floor: Floor::new(),
             sharer: None,
+            share_viewers_for: None,
+            share_viewers: Vec::new(),
         }
     }
 }
@@ -524,14 +530,28 @@ impl Outbox {
         self.flush();
     }
 
-    /// The slot map already waiting for the same call as `event`, if that is one too.
+    /// The slot map or share-viewer list already waiting for the same call as `event`.
     fn waiting_slots(&mut self, event: &Event) -> Option<&mut Event> {
-        let Event::Slots { call_id, .. } = event else {
-            return None;
-        };
-        self.waiting.iter_mut().find(
-            |waiting| matches!(waiting, Event::Slots { call_id: other, .. } if other == call_id),
-        )
+        match event {
+            Event::Slots { call_id, .. } => self.waiting.iter_mut().find(
+                |waiting| matches!(waiting, Event::Slots { call_id: other, .. } if other == call_id),
+            ),
+            Event::ShareViewers {
+                room_id,
+                sharer_call_id,
+                ..
+            } => self.waiting.iter_mut().find(|waiting| {
+                matches!(
+                    waiting,
+                    Event::ShareViewers {
+                        room_id: r,
+                        sharer_call_id: c,
+                        ..
+                    } if r == room_id && c == sharer_call_id
+                )
+            }),
+            _ => None,
+        }
     }
 
     /// An event that may be dropped when the queue is full.
@@ -2356,6 +2376,67 @@ impl Engine {
         let ids: Vec<PeerId> = self.peers.keys().copied().collect();
         for id in ids {
             self.plan_screen(id, ceiling, now);
+        }
+        self.sync_share_viewers();
+    }
+
+    /// Reports changes in who is actively watching each room's screen share to that share's owner.
+    fn sync_share_viewers(&mut self) {
+        let mut updates: Vec<Event> = Vec::new();
+        for (room_id, room) in &mut self.rooms {
+            let active_sharer = room
+                .sharer
+                .filter(|id| self.peers.get(id).is_some_and(Peer::share_live));
+            if room.share_viewers_for != active_sharer {
+                if let Some(prev) = room.share_viewers_for {
+                    if !room.share_viewers.is_empty() {
+                        if let Some(peer) = self.peers.get(&prev) {
+                            updates.push(Event::ShareViewers {
+                                room_id: room_id.clone(),
+                                sharer_call_id: peer.call_id.clone(),
+                                user_ids: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                room.share_viewers.clear();
+                room.share_viewers_for = active_sharer;
+            }
+            let Some(sharer_id) = active_sharer else {
+                continue;
+            };
+            let mut viewers: Vec<String> = Vec::new();
+            for &member_id in &room.members {
+                if member_id == sharer_id {
+                    continue;
+                }
+                let Some(peer) = self.peers.get(&member_id) else {
+                    continue;
+                };
+                if !peer.connected || peer.deafened {
+                    continue;
+                }
+                let watching = peer.screens.iter().any(|screen| {
+                    screen.wanted == Some((sharer_id, Layer::Share))
+                        || screen.showing == Some((sharer_id, Layer::Share))
+                });
+                if watching && !viewers.contains(&peer.user_id) {
+                    viewers.push(peer.user_id.clone());
+                }
+            }
+            if viewers != room.share_viewers {
+                room.share_viewers = viewers.clone();
+                if let Some(sharer) = self.peers.get(&sharer_id) {
+                    updates.push(Event::ShareViewers {
+                        room_id: room_id.clone(),
+                        sharer_call_id: sharer.call_id.clone(),
+                        user_ids: viewers,
+                    });
+                }
+            }
+        }
+        for event in updates {
+            self.events.tell(event);
         }
     }
 

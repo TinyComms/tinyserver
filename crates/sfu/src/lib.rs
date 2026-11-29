@@ -278,6 +278,13 @@ pub enum Event {
         room_id: String,
         user_ids: Vec<String>,
     },
+    /// Who is currently watching the room's active screen share, in join order.
+    /// Sent to the sharer whenever the viewer list changes (and cleared when sharing ends).
+    ShareViewers {
+        room_id: String,
+        sharer_call_id: String,
+        user_ids: Vec<String>,
+    },
     /// The SFU dropped a participant. A `leave` from the API sends nothing.
     Left { call_id: String, lost: Lost },
     /// Every 5 s.
