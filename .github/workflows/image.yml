@@ -1,9 +1,7 @@
-# The server image. ci.yml calls this in parallel with check on main (pushing :<sha> immediately),
-# then promotes :<sha> to :main once check passes. A pull request that changes how the image is
-# built (the Dockerfile, the manifests, the toolchain, the entrypoint) builds it here without
-# pushing, so a broken image shows up before the merge and not on the host.
-#
-# The layer cache is in GHCR, at :buildcache, not in the Actions cache.
+# The server image. On main pushes, ci.yml calls this in parallel with check: it compiles
+# tinyserver natively on the self-hosted runner (ubuntu:22.04 glibc 2.35 + sccache + mold) and
+# packs the binary into debian:bookworm-slim via Dockerfile.prebuilt in seconds.
+# On PRs touching Dockerfile/manifests, it validates the standalone multi-stage Dockerfile too.
 
 name: image
 
@@ -19,6 +17,7 @@ on:
   pull_request:
     paths:
       - Dockerfile
+      - Dockerfile.prebuilt
       - .dockerignore
       - Cargo.toml
       - Cargo.lock
@@ -33,18 +32,18 @@ permissions:
 
 env:
   IMAGE: ghcr.io/tinycomms/tinyserver
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C linker-features=-lld -C link-arg=-fuse-ld=mold"
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    runs-on: [self-hosted, linux, x64, tinycomms, tinyserver]
+    timeout-minutes: 30
     concurrency:
       group: image-${{ github.event_name }}-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v5
-
-      - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
         if: inputs.push || github.event.pull_request.head.repo.full_name == github.repository
@@ -53,15 +52,35 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: ${{ inputs.push == true }}
-          tags: |
-            ${{ env.IMAGE }}:${{ github.sha }}
-            ${{ inputs.tag_main && format('{0}:main', env.IMAGE) || '' }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
-          cache-to: ${{ inputs.push && format('type=registry,ref={0}:buildcache,mode=max', env.IMAGE) || '' }}
+      - name: Build release binary natively (sccache + mold)
+        if: inputs.push
+        run: |
+          cargo build --release --bin tinyserver
+          ldd target/release/tinyserver
+
+      - name: Build and push fast image (Dockerfile.prebuilt)
+        if: inputs.push
+        env:
+          TAG_MAIN: ${{ inputs.tag_main }}
+        run: |
+          set -euo pipefail
+          tag_sha="${IMAGE}:${GITHUB_SHA}"
+          ctx=$(mktemp -d)
+          trap 'rm -rf "$ctx"' EXIT
+          cp target/release/tinyserver deploy/entrypoint.sh Dockerfile.prebuilt "$ctx/"
+          DOCKER_BUILDKIT=1 docker build -f "$ctx/Dockerfile.prebuilt" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "$tag_sha" "$ctx"
+          docker push "$tag_sha"
+          if [ "$TAG_MAIN" = "true" ]; then
+            docker tag "$tag_sha" "${IMAGE}:main"
+            docker push "${IMAGE}:main"
+          fi
+
+      - name: Verify standalone Dockerfile on PR
+        if: "!inputs.push"
+        run: |
+          set -euo pipefail
+          DOCKER_BUILDKIT=1 docker build -f Dockerfile -t "tinyserver-pr-check:${GITHUB_SHA}" .
+          docker rmi "tinyserver-pr-check:${GITHUB_SHA}" || true
