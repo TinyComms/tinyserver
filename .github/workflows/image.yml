@@ -33,6 +33,8 @@ permissions:
 env:
   IMAGE: ghcr.io/tinycomms/tinyserver
   CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: /home/runner/target
+  CARGO_BUILD_JOBS: "12"
   RUSTFLAGS: "-C linker-features=-lld -C link-arg=-fuse-ld=mold"
 
 jobs:
@@ -56,7 +58,7 @@ jobs:
         if: inputs.push
         run: |
           cargo build --release --bin tinyserver
-          ldd target/release/tinyserver
+          ldd "${CARGO_TARGET_DIR:-target}/release/tinyserver"
 
       - name: Build and push fast image (Dockerfile.prebuilt)
         if: inputs.push
@@ -67,7 +69,7 @@ jobs:
           tag_sha="${IMAGE}:${GITHUB_SHA}"
           ctx=$(mktemp -d)
           trap 'rm -rf "$ctx"' EXIT
-          cp target/release/tinyserver deploy/entrypoint.sh Dockerfile.prebuilt "$ctx/"
+          cp "${CARGO_TARGET_DIR:-target}/release/tinyserver" deploy/entrypoint.sh Dockerfile.prebuilt "$ctx/"
           DOCKER_BUILDKIT=1 docker build -f "$ctx/Dockerfile.prebuilt" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \

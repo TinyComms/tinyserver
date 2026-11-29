@@ -27,6 +27,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_TARGET_DIR: /home/runner/target
+  CARGO_BUILD_JOBS: "12"
   RUSTFLAGS: "-C linker-features=-lld -C link-arg=-fuse-ld=mold"
 
 jobs:
