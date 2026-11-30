@@ -547,6 +547,51 @@ pub async fn claim(pool: &PgPool, claim: &Claim<'_>) -> Result<bool, PasskeyErro
     Ok(seeded)
 }
 
+pub struct UpgradePeek {
+    pub user_id: String,
+    pub display_name: String,
+    pub state: Option<Value>,
+}
+
+/// Reads a live OIDC-to-passkey upgrade ceremony without spending it.
+pub async fn peek_upgrade(pool: &PgPool, id: &str) -> Result<Option<UpgradePeek>, PasskeyError> {
+    let row: Option<(String, String, Option<Value>)> = sqlx::query_as(
+        "SELECT user_id::text, display_name, state
+         FROM app_passkey_upgrade_peek($1)",
+    )
+    .bind(token_digest(id).as_slice())
+    .fetch_optional(pool)
+    .await
+    .map_err(from_pg)?;
+    Ok(row.map(|(user_id, display_name, state)| UpgradePeek {
+        user_id,
+        display_name,
+        state,
+    }))
+}
+
+pub struct PasskeyAttach<'a> {
+    pub user_id: &'a str,
+    pub subject: &'a str,
+    pub credential: &'a NewCredential<'a>,
+    pub codes: &'a [String],
+}
+
+/// Attaches a passkey directly to an already-verified account (such as right after OIDC sign-in)
+/// and seeds recovery codes if the account has none. Returns whether codes were seeded.
+pub async fn attach_passkey(
+    pool: &PgPool,
+    attach: &PasskeyAttach<'_>,
+) -> Result<bool, PasskeyError> {
+    let hashes = code_hashes(attach.codes)?;
+    let mut tx = pool.begin().await.map_err(from_pg)?;
+    attach_in(&mut tx, attach.user_id, attach.subject).await?;
+    insert_in(&mut tx, attach.user_id, attach.subject, attach.credential).await?;
+    let seeded = seed_in(&mut tx, attach.user_id, &hashes).await?;
+    tx.commit().await.map_err(from_pg)?;
+    Ok(seeded)
+}
+
 /// The account an unused recovery code belongs to.
 pub async fn recovery_owner(pool: &PgPool, hash: &[u8]) -> Result<Option<String>, PasskeyError> {
     sqlx::query_scalar("SELECT app_passkey_recovery_lookup($1)::text")

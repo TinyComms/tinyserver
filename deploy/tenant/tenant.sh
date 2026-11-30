@@ -2,33 +2,36 @@
 # One community, one stack. Makes the files that turn deploy/compose.yml into a tenant that
 # shares nothing with another tenant, and runs compose for it.
 #
-#   tenant.sh new <name> [options]      make tenants/<name>/tenant.env and tenants/<name>/secrets/
+#   tenant.sh new <name> [options]      make tenants/<name>/tenant.env (and secrets/ for pocket-id)
 #   tenant.sh env <name>                print the path of the env file
 #   tenant.sh compose <name> [args...]  docker compose for that tenant: up -d, ps, logs, down -v
 #
-# The stack is deploy/compose.yml, unchanged. What makes it a tenant is the environment this
-# writes: a project name (so containers, networks and volumes are named for it), its own subnet,
-# media port, database and role names, passwords, media signing secret and secrets directory.
-# See deploy/tenant/README.md and docs/privacy/tenancy.md.
+# TinyCloud defaults (passkey-only, no Cloudflare, minimal logging, sealed E2EE attachments):
+#   --auth passkey|pocket-id    passkey (default) uses built-in passkeys via deploy/compose.passkey.yml
+#                               with no Pocket ID container. pocket-id runs Pocket ID.
+#   --ingress proxy|tunnel      proxy (default) uses deploy/compose.proxy.yml on a per-tenant
+#                               loopback HTTP port (18000+N) behind Caddy/nginx, with no Cloudflare
+#                               tunnel. tunnel runs cloudflared.
+#   --scan none|clamd           none (default) uses deploy/scan-off.yml (no clamd, for sealed E2EE
+#                               attachments). clamd scans plaintext uploads.
+#   --logs minimal|standard     minimal (default) uses deploy/compose.nologs.yml (warn level, ring
+#                               off, Postgres terse). standard keeps default info logs.
 #
-# Options for `new`:
+# Other options for `new`:
 #   --dir DIR           where tenants live; default ./tenants next to this script
 #   --prefix P          project name prefix; default tinyserver, so the project is tinyserver-<name>
-#   --index N           1 to 250. Picks the subnet 10.77.N.0/24 and the media port 50000+N.
+#   --index N           1 to 250. Picks subnet 10.77.N.0/24, media port 50000+N, HTTP port 18000+N.
 #                       Default: derived from the name, then checked against the other tenants in DIR
 #   --subnet CIDR       a /24 for the inside network, instead of 10.77.N.0/24. The tunnel is .10
 #   --media-port P      instead of 50000+N
+#   --http-port P       loopback HTTP port for --ingress proxy, instead of 18000+N
 #   --chat-url URL      TINYSERVER_PUBLIC_URL; default https://<name>.example.invalid
-#   --auth-url URL      AUTH_PUBLIC_URL; default https://auth-<name>.example.invalid
-#   --tunnel-token T    TUNNEL_TOKEN. Without one the file says to set it, and compose refuses to
-#                       start the tunnel until you do
-#   --scan clamd|none   clamd (the default) scans uploads as a single community does. none runs
-#                       the tenant with deploy/scan-off.yml: no clamd, no scanning. Only for a
-#                       community whose attachments are sealed on the sending device
+#   --auth-url URL      AUTH_PUBLIC_URL (only used with --auth pocket-id)
+#   --tunnel-token T    TUNNEL_TOKEN (only used with --ingress tunnel)
+#   --ip-header H       TINYSERVER_CLIENT_IP_HEADER for --ingress proxy; default x-real-ip
 #
-# `new` refuses to reuse a name, a project, a subnet, a media port or a database name that another
-# tenant in the same directory has. It does not look at what else is on the host: Docker refuses
-# an overlapping subnet, and a published port that is taken fails `up`.
+# `new` refuses to reuse a name, a project, a subnet, a media port, an HTTP port, or a database
+# name that another tenant in the same directory has.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -71,10 +74,15 @@ cmd_new() {
     index=
     subnet=
     port=
+    http_port=
     chat=
-    auth=
+    auth_url=
     token=
-    scan=clamd
+    auth_mode=passkey
+    ingress=proxy
+    scan=none
+    logs=minimal
+    ip_header=x-real-ip
     while [ $# -gt 0 ]; do
         [ $# -ge 2 ] || die "$1 needs a value"
         case "$1" in
@@ -83,16 +91,37 @@ cmd_new() {
             --index) index=$2 ;;
             --subnet) subnet=$2 ;;
             --media-port) port=$2 ;;
+            --http-port) http_port=$2 ;;
             --chat-url) chat=$2 ;;
-            --auth-url) auth=$2 ;;
+            --auth-url) auth_url=$2 ;;
             --tunnel-token) token=$2 ;;
+            --auth) auth_mode=$2 ;;
+            --ingress) ingress=$2 ;;
             --scan) scan=$2 ;;
+            --logs) logs=$2 ;;
+            --ip-header) ip_header=$2 ;;
             *) die "unknown option $1" ;;
         esac
         shift 2
     done
     case "$prefix" in
         '' | *[!a-z0-9_-]* | [!a-z0-9]*) die "the prefix is lower case letters, digits, hyphens and underscores" ;;
+    esac
+    case "$auth_mode" in
+        passkey | pocket-id) ;;
+        *) die "--auth is passkey or pocket-id" ;;
+    esac
+    case "$ingress" in
+        proxy | tunnel) ;;
+        *) die "--ingress is proxy or tunnel" ;;
+    esac
+    case "$scan" in
+        clamd | none) ;;
+        *) die "--scan is none or clamd" ;;
+    esac
+    case "$logs" in
+        minimal | standard) ;;
+        *) die "--logs is minimal or standard" ;;
     esac
     mkdir -p "$dir"
     dir=$(cd "$dir" && pwd)
@@ -118,12 +147,17 @@ cmd_new() {
         '' | *[!0-9]*) die "--media-port is a number" ;;
     esac
     [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || die "--media-port is 1024 to 65535"
-    case "$scan" in
-        clamd | none) ;;
-        *) die "--scan is clamd or none" ;;
+    [ -n "$http_port" ] || http_port=$((18000 + index))
+    case "$http_port" in
+        '' | *[!0-9]*) die "--http-port is a number" ;;
     esac
+    [ "$http_port" -ge 1024 ] && [ "$http_port" -le 65535 ] || die "--http-port is 1024 to 65535"
     [ -n "$chat" ] || chat="https://$name.example.invalid"
-    [ -n "$auth" ] || auth="https://auth-$name.example.invalid"
+    if [ "$auth_mode" = pocket-id ]; then
+        [ -n "$auth_url" ] || auth_url="https://auth-$name.example.invalid"
+    else
+        auth_url="https://unused.invalid"
+    fi
 
     target="$dir/$name"
     [ ! -e "$target" ] || die "$target exists; choose another name or remove it"
@@ -138,16 +172,21 @@ cmd_new() {
             esac
             [ "$(value_of "$other" "$key")" != "$mine" ] || die "$key $mine is already used by $other"
         done
+        if [ "$ingress" = proxy ]; then
+            other_http=$(value_of "$other" TINYSERVER_HTTP_PORT)
+            [ -z "$other_http" ] || [ "$other_http" != "$http_port" ] || die "TINYSERVER_HTTP_PORT $http_port is already used by $other"
+        fi
     done
 
     mkdir -p "$target/secrets"
     chmod 700 "$target" "$target/secrets"
-    # The three files deploy/compose.yml mounts as Docker secrets. Containers read them as their
-    # own users, so they are world readable inside a directory only the operator can enter.
-    for secret in oidc_client_secret pocketid_api_key pocketid_encryption_key; do
-        random_hex 32 >"$target/secrets/$secret"
-        chmod 444 "$target/secrets/$secret"
-    done
+    if [ "$auth_mode" = pocket-id ]; then
+        # The three files deploy/compose.yml mounts as Docker secrets for Pocket ID.
+        for secret in oidc_client_secret pocketid_api_key pocketid_encryption_key; do
+            random_hex 32 >"$target/secrets/$secret"
+            chmod 444 "$target/secrets/$secret"
+        done
+    fi
 
     envfile="$target/tenant.env"
     (
@@ -167,11 +206,17 @@ cmd_new() {
             echo "TINYSERVER_TUNNEL_IP=$base.10"
             echo "TINYSERVER_MEDIA_PORT=$port"
             echo "TINYSERVER_SECRETS_DIR=$(hostpath "$target/secrets")"
-            echo "# clamd scans uploads; none adds deploy/scan-off.yml, for sealed attachments only."
+            echo "TENANT_AUTH=$auth_mode"
+            echo "TENANT_INGRESS=$ingress"
             echo "TENANT_SCAN=$scan"
+            echo "TENANT_LOGS=$logs"
             echo "TINYSERVER_PUBLIC_URL=$chat"
-            echo "AUTH_PUBLIC_URL=$auth"
-            if [ -n "$token" ]; then
+            echo "AUTH_PUBLIC_URL=$auth_url"
+            if [ "$ingress" = proxy ]; then
+                echo "TINYSERVER_HTTP_PORT=$http_port"
+                echo "TINYSERVER_CLIENT_IP_HEADER=$ip_header"
+                echo "TUNNEL_TOKEN=unused"
+            elif [ -n "$token" ]; then
                 echo "TUNNEL_TOKEN=$token"
             else
                 echo "# Set this to the tunnel token for this tenant's hostnames. Compose refuses to start without it."
@@ -192,7 +237,12 @@ cmd_new() {
     echo "  project   $project"
     echo "  database  tenant_$id   roles ${id}_owner, ${id}_runtime"
     echo "  subnet    $subnet   media port $port"
-    echo "  scanning  $scan"
+    if [ "$ingress" = proxy ]; then
+        echo "  http      127.0.0.1:$http_port (proxy header $ip_header)"
+    else
+        echo "  ingress   tunnel"
+    fi
+    echo "  auth      $auth_mode   scanning $scan   logs $logs"
     echo "  env file  $envfile"
     echo "next:"
     echo "  TENANT_DIR=$dir sh $0 compose $name up -d"
@@ -218,9 +268,21 @@ cmd_compose() {
     project=$(value_of "$file" COMPOSE_PROJECT_NAME)
     [ -n "$project" ] || die "$file has no COMPOSE_PROJECT_NAME"
     # TENANT_COMPOSE_FILES: more compose files, space separated, after deploy/compose.yml.
-    files="-f $(hostpath "$deploy_dir")/compose.yml"
+    base_dir=$(hostpath "$deploy_dir")
+    files="-f $base_dir/compose.yml"
+    # Existing tenants written before TENANT_AUTH / TENANT_INGRESS / TENANT_LOGS keep their
+    # previous compose behaviour when those keys are absent.
+    if [ "$(value_of "$file" TENANT_AUTH)" = passkey ]; then
+        files="$files -f $base_dir/compose.passkey.yml"
+    fi
+    if [ "$(value_of "$file" TENANT_INGRESS)" = proxy ]; then
+        files="$files -f $base_dir/compose.proxy.yml"
+    fi
     if [ "$(value_of "$file" TENANT_SCAN)" = none ]; then
-        files="$files -f $(hostpath "$deploy_dir")/scan-off.yml"
+        files="$files -f $base_dir/scan-off.yml"
+    fi
+    if [ "$(value_of "$file" TENANT_LOGS)" = minimal ]; then
+        files="$files -f $base_dir/compose.nologs.yml"
     fi
     for extra in ${TENANT_COMPOSE_FILES:-}; do
         files="$files -f $extra"

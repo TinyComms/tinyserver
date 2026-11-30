@@ -15,12 +15,15 @@ const SERVICE: &str = "tinyserver";
 const KEY_FILE: &str = "/var/lib/tinyserver-keys/e2ee-server-key";
 
 /// What an overlay may change. Everything else must reach the container as `compose.yml` wrote
-/// it. The provider's settings are emptied by `compose.passkey.yml`; the scanner's are changed
-/// by `scan-off.yml`.
+/// it. The provider's settings are emptied by `compose.passkey.yml`, the scanner's are changed
+/// by `scan-off.yml`, and the logging switches are tightened by `compose.nologs.yml`.
 fn may_change(key: &str) -> bool {
     key.starts_with("TINYSERVER_OIDC_")
         || key == "TINYSERVER_SCAN_ENGINE"
         || key == "TINYSERVER_CLAMD_SOCKET"
+        || key == "TINYSERVER_LOG_LEVEL"
+        || key == "TINYSERVER_LOG_RING"
+        || key == "TINYSERVER_LOG_EXPORT"
 }
 
 /// One service of one compose file: its keys with whatever follows the colon, and its
@@ -201,6 +204,7 @@ fn every_overlay_combination_keeps_what_compose_yml_gives_the_server() {
     let names = overlays();
     for known in [
         "compose.image.yml",
+        "compose.nologs.yml",
         "compose.passkey.yml",
         "compose.proxy.yml",
         "scan-off.yml",
@@ -236,6 +240,11 @@ fn every_overlay_combination_keeps_what_compose_yml_gives_the_server() {
         if files.iter().any(|file| file == "scan-off.yml") {
             assert_eq!(environment["TINYSERVER_SCAN_ENGINE"], "none", "{files:?}");
             assert_eq!(environment["TINYSERVER_CLAMD_SOCKET"], "", "{files:?}");
+        }
+        if files.iter().any(|file| file == "compose.nologs.yml") {
+            assert_eq!(environment["TINYSERVER_LOG_LEVEL"], "warn", "{files:?}");
+            assert_eq!(environment["TINYSERVER_LOG_RING"], "off", "{files:?}");
+            assert_eq!(environment["TINYSERVER_LOG_EXPORT"], "off", "{files:?}");
         }
     }
 }

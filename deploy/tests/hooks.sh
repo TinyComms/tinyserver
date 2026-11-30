@@ -63,7 +63,7 @@ as_pg() {
 say "== Two tenants with the real schema and some data"
 
 for t in alpha bravo charlie; do
-    tenant new "$t" --dir "$work" --prefix "$PREFIX" --tunnel-token placeholder >/dev/null || fail "new $t"
+    tenant new "$t" --dir "$work" --prefix "$PREFIX" --auth pocket-id --ingress tunnel --scan clamd --logs standard --tunnel-token placeholder >/dev/null || fail "new $t"
 done
 for t in alpha bravo; do
     if ! tenant compose "$t" up -d tinyserver >"$work/$t.up" 2>&1; then

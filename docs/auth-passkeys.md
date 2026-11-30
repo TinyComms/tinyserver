@@ -131,9 +131,12 @@ The owner drives the move from the client. A shell is needed for the backup, the
 
 3. **Add your own passkey.** In the client, Server Settings › Sign-in › Add a passkey. This uses a claim page, which works while the choice is still *Through Pocket ID only*; signing in with a passkey does not yet.
 
-4. **Choose *Passkeys, or through Pocket ID*, then try your passkey.** Server Settings › Privacy. The passkey page now opens at sign-in, with "Sign in with Pocket ID instead", so members who have not moved still get in. The choice takes effect at once. Nothing is refused here. Now sign in with your passkey in every browser your members use, on both a phone and a computer, before you send anyone a link. This is the check that has not been done for you.
+4. **Choose *Passkeys, or through Pocket ID*, then try your passkey.** Server Settings › Privacy. The passkey page now opens at sign-in, with "Sign in with Pocket ID instead", so members who have not moved still get in. The choice takes effect at once. Nothing is refused here. Now sign in with your passkey in every browser your members use, on both a phone and a computer.
 
-5. **Send passkey links.** From the same page, pick the members and make their links; the client shows each once, with Copy per row and Copy all. A new link for a person replaces their old one. Each link works once, for that member only, and expires (14 days by default, 1 to 90). The server keeps only a hash.
+5. **Members move themselves automatically (no manual links needed).** While *Passkeys, or through Pocket ID* is on:
+   - Any member who signs in through Pocket ID without a built-in passkey yet is prompted right inside the sign-in flow to create their passkey (with a *Skip for now* fallback) before returning to Tiny.
+   - Any member already signed in to Tiny can create their first passkey in one click from the in-app banner or Server Settings › Sign-in › *Add a passkey*, without needing to sign out and back in first (`POST /v1/me/passkeys/link` skips the 10-minute recent-sign-in check for a member's first passkey).
+   - Manual claim links from Server Settings › Privacy (or `auth claim-links` below) remain available as a fallback if you need to onboard someone who lost Pocket ID access.
 
    Send each person only their own link, by a way you trust (Signal, email, in person). The link carries its token after a `#`, which a browser never sends anywhere, so it is not in any server or proxy log. Anyone who holds an unused link can set up a passkey on that account, so treat a link like a password reset.
 

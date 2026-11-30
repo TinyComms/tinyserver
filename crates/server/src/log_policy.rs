@@ -782,8 +782,41 @@ fn filter_for(policy: &LogPolicy) -> EnvFilter {
     EnvFilter::new(directive)
 }
 
+/// Formats a panic payload and optional location through [`redact_value`], so panics never
+/// leak tokens, URLs with credentials, or secrets to stderr.
+pub fn format_panic(message: &str, location: Option<(&str, u32)>) -> String {
+    let safe = redact_value(message);
+    let safe = cut(&safe);
+    match location {
+        Some((file, line)) => format!("error tinyserver panic at {file}:{line}: {safe}"),
+        None => format!("error tinyserver panic: {safe}"),
+    }
+}
+
+/// Formats a fatal error returned from `main` through [`redact_value`].
+pub fn format_fatal(message: &str) -> String {
+    let safe = redact_value(message);
+    format!("error tinyserver fatal: {}", cut(&safe))
+}
+
+/// Installs a panic hook that runs every panic message through [`redact_value`].
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        let location = info.location().map(|loc| (loc.file(), loc.line()));
+        let line = format_panic(payload, location);
+        let _ = writeln!(io::stderr(), "{line}");
+    }));
+}
+
 /// Installs the process subscriber. Call once, before other work. A second call is ignored.
 pub fn install(policy: LogPolicy) -> LogGuard {
+    install_panic_hook();
     let ring = Arc::new(Mutex::new(Ring::default()));
     let operator = RedactLayer {
         policy: policy.clone(),
@@ -1217,5 +1250,25 @@ mod tests {
         assert!(!line.contains("another-secret"), "{line}");
         assert!(!line.contains("third-secret"), "{line}");
         assert!(line.contains("q=[redacted]"), "{line}");
+    }
+
+    #[test]
+    fn panics_and_fatal_errors_are_redacted() {
+        let panic_line = format_panic(
+            "failed talking to postgres://app_owner:supersecret@db:5432/tiny with Bearer tok_live_1234567890",
+            Some(("crates/server/src/main.rs", 42)),
+        );
+        assert!(!panic_line.contains("supersecret"), "{panic_line}");
+        assert!(!panic_line.contains("tok_live_1234567890"), "{panic_line}");
+        assert!(
+            panic_line.contains("crates/server/src/main.rs:42"),
+            "{panic_line}"
+        );
+
+        let fatal_line = format_fatal(
+            "connect failed: authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig_secret",
+        );
+        assert!(!fatal_line.contains("sig_secret"), "{fatal_line}");
+        assert!(fatal_line.contains("[redacted]"), "{fatal_line}");
     }
 }

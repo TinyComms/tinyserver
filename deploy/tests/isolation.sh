@@ -47,8 +47,8 @@ trap cleanup EXIT INT TERM
 # ---------------------------------------------------------------------------------------------
 say "== The tenant generator"
 
-tenant new alpha --dir "$work" --prefix "$PREFIX" --tunnel-token placeholder >/dev/null || fail "new alpha"
-tenant new bravo --dir "$work" --prefix "$PREFIX" --tunnel-token placeholder >/dev/null || fail "new bravo"
+tenant new alpha --dir "$work" --prefix "$PREFIX" --auth pocket-id --ingress tunnel --scan clamd --logs standard --tunnel-token placeholder >/dev/null || fail "new alpha"
+tenant new bravo --dir "$work" --prefix "$PREFIX" --auth pocket-id --ingress tunnel --scan clamd --logs standard --tunnel-token placeholder >/dev/null || fail "new bravo"
 A_ENV="$work/alpha/tenant.env"
 B_ENV="$work/bravo/tenant.env"
 
@@ -152,12 +152,17 @@ caps=$(printf '%s
 equals "clamd adds back exactly the same five" "CHOWN DAC_OVERRIDE FOWNER SETGID SETUID " "$caps"
 contains "the serving process scans with clamd by default" "$ts_block" "TINYSERVER_SCAN_ENGINE: clamd"
 
-# A tenant made with --scan none runs without clamd, and only that tenant.
-tenant new echo --dir "$work" --prefix "$PREFIX" --tunnel-token placeholder --scan none >/dev/null || fail "new echo"
+# Default TinyCloud tenant: passkeys only (no Pocket ID), local proxy (no Cloudflare tunnel),
+# no clamd (sealed E2EE attachments), minimal logs.
+tenant new echo --dir "$work" --prefix "$PREFIX" >/dev/null || fail "new echo"
 cfg_e=$(tenant_cfg echo)
-contains "--scan none: the serving process has scanning off" "$(svc_block tinyserver "$cfg_e")" "TINYSERVER_SCAN_ENGINE: none"
-lacks "--scan none: no clamd socket" "$(svc_block tinyserver "$cfg_e")" "clamd:3310"
-equals "--scan none: no clamd service runs" "" "$(svc_block clamd "$cfg_e")"
+contains "default tenant: scanning is off" "$(svc_block tinyserver "$cfg_e")" "TINYSERVER_SCAN_ENGINE: none"
+lacks "default tenant: no clamd socket" "$(svc_block tinyserver "$cfg_e")" "clamd:3310"
+equals "default tenant: no clamd service runs" "" "$(svc_block clamd "$cfg_e")"
+equals "default tenant: no pocket-id service runs" "" "$(svc_block pocket-id "$cfg_e")"
+equals "default tenant: no cloudflare tunnel runs" "" "$(svc_block tunnel "$cfg_e")"
+contains "default tenant: minimal logs (warn)" "$(svc_block tinyserver "$cfg_e")" "TINYSERVER_LOG_LEVEL: warn"
+contains "default tenant: debug ring off" "$(svc_block tinyserver "$cfg_e")" "TINYSERVER_LOG_RING: \"off\""
 lacks "--scan none: nothing waits for clamd" "$(svc_block tinyserver "$cfg_e")" "clamd:"
 contains "and alpha, beside it, still scans" "$(svc_block tinyserver "$cfg_a")" "TINYSERVER_SCAN_ENGINE: clamd"
 check_not "--scan takes clamd or none" tenant new foxtrot --dir "$work" --prefix "$PREFIX" --scan maybe

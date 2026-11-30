@@ -6,22 +6,30 @@ promises and what it does not is in `docs/privacy/tenancy.md`.
 
 ## Make and run a tenant
 
+By default a new tenant runs with **built-in passkeys only** (no Pocket ID), a **direct reverse
+proxy** on a per-tenant loopback HTTP port (no Cloudflare tunnel), **no clamd** (for sealed E2EE
+attachments), and **minimal logs** (`warn`, debug ring off, Postgres terse):
+
 ```sh
-sh deploy/tenant/tenant.sh new acme --chat-url https://acme.example.org \
-    --auth-url https://auth.acme.example.org --tunnel-token <token>
+sh deploy/tenant/tenant.sh new acme --chat-url https://acme.example.org
 sh deploy/tenant/tenant.sh compose acme up -d
 ```
 
-`new` writes `tenants/acme/tenant.env` (0600, passwords included) and `tenants/acme/secrets/`. The
-project is `tinyserver-acme`, the database `tenant_acme`, the roles `acme_owner` and
-`acme_runtime`, the subnet `10.77.N.0/24` and the media port `50000+N`, with N from the name
-unless `--index` says otherwise. `--scan none` runs the tenant without clamd, for sealed
-attachments only. Limits are commented out at the end of the env file. `TENANT_DIR` puts the
-tenants somewhere else. `compose` passes anything after the name to `docker compose`.
+`new` writes `tenants/acme/tenant.env` (0600, passwords included). The project is `tinyserver-acme`,
+the database `tenant_acme`, the roles `acme_owner` and `acme_runtime`, the subnet `10.77.N.0/24`,
+the media port `50000+N`, and the loopback HTTP port `127.0.0.1:(18000+N)` for your host reverse
+proxy (Caddy/nginx), with `N` from the name unless `--index` says otherwise. Limits are commented
+out at the end of the env file. `TENANT_DIR` puts the tenants somewhere else. `compose` passes
+anything after the name to `docker compose`.
 
-Pocket ID needs its client and first admin, as for a single community: from `deploy/`,
-`TINYSERVER_SECRETS_DIR=tenant/tenants/acme/secrets COMPOSE="sh tenant/tenant.sh compose acme" sh pocket-id/setup.sh <username>`.
-The secrets are already there, made by `new`; setup registers them.
+Opt-in overrides when a tenant needs legacy components:
+
+- `--auth pocket-id --auth-url https://auth.acme.example.org` adds Pocket ID and generates its
+  secrets under `tenants/acme/secrets/`. Then register its client and admin from `deploy/`:
+  `TINYSERVER_SECRETS_DIR=tenant/tenants/acme/secrets COMPOSE="sh tenant/tenant.sh compose acme" sh pocket-id/setup.sh <username>`.
+- `--ingress tunnel --tunnel-token <token>` uses Cloudflare Tunnel instead of a local proxy.
+- `--scan clamd` turns ClamAV scanning on for plaintext uploads.
+- `--logs standard` keeps default `info` logging and the in-memory debug ring.
 
 ## Operator hooks
 

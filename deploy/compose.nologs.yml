@@ -1,0 +1,22 @@
+# Minimal logging (no activity logs): suppresses per-user connection/sign-in info lines, turns off
+# the in-memory debug ring and SIGUSR1 bundle export, and puts Postgres in terse warning-only mode
+# (no DETAIL lines, no statement logging). Use on top of compose.yml, e.g.:
+#
+#   docker compose -f compose.yml -f compose.passkey.yml -f compose.proxy.yml -f compose.nologs.yml up -d
+#
+# See docs/privacy/telemetry-and-logging.md section 6.
+
+services:
+  postgres:
+    command:
+      - postgres
+      - -c
+      - log_min_messages=warning
+      - -c
+      - log_error_verbosity=terse
+
+  tinyserver:
+    environment:
+      TINYSERVER_LOG_LEVEL: warn
+      TINYSERVER_LOG_RING: "off"
+      TINYSERVER_LOG_EXPORT: "off"

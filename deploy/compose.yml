@@ -131,11 +131,14 @@ services:
       # The header your proxy puts the client's address in. Unset reads Cloudflare's
       # cf-connecting-ip. See "Without Cloudflare" in deploy/README.md.
       TINYSERVER_CLIENT_IP_HEADER: ${TINYSERVER_CLIENT_IP_HEADER:-}
-      # Debug bundles. The image is read-only, so this is a tmpfs. The owner invite is in
-      # /bootstrap, written by tinyserver-init. The external sender's private key is not on
+      # Debug bundles. The image is read-only, so this is a tmpfs. The external sender's private key is not on
       # that tmpfs: a restart would lose it and every client would refuse the new one.
       TINYSERVER_DATA_DIR: /var/lib/tinyserver
       TINYSERVER_E2EE_KEY_FILE: /var/lib/tinyserver-keys/e2ee-server-key
+      # Logging policy. compose.nologs.yml sets warn / off / off for managed no-activity-log stacks.
+      TINYSERVER_LOG_LEVEL: ${TINYSERVER_LOG_LEVEL:-info}
+      TINYSERVER_LOG_RING: ${TINYSERVER_LOG_RING:-on}
+      TINYSERVER_LOG_EXPORT: ${TINYSERVER_LOG_EXPORT:-on}
     tmpfs:
       - /var/lib/tinyserver:uid=10001,gid=10001,mode=0700
     secrets:
