@@ -28,8 +28,9 @@ use axum::{Extension, Json, Router};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use db::{
-    AuthError, Ceremony, Claim, NewCeremony, NewCredential, PasskeyError, PendingPeek, PgPool,
-    Recovery, Signup, CEREMONY_SECS, PASSKEY_ISSUER, RECOVERY_CODES,
+    AuthError, Ceremony, Claim, NewCeremony, NewCredential, PasskeyAttach, PasskeyError,
+    PendingPeek, PgPool, Recovery, Signup, CEREMONY_SECS, CONTINUE_SECS, PASSKEY_ISSUER,
+    RECOVERY_CODES,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -130,6 +131,9 @@ pub(crate) fn routes() -> Router<PgPool> {
         .route("/v1/auth/passkey/claim/peek", post(claim_peek))
         .route("/v1/auth/passkey/claim/begin", post(claim_begin))
         .route("/v1/auth/passkey/claim/finish", post(claim_finish))
+        .route("/v1/auth/passkey/upgrade/begin", post(upgrade_begin))
+        .route("/v1/auth/passkey/upgrade/finish", post(upgrade_finish))
+        .route("/v1/auth/passkey/upgrade/continue", post(upgrade_continue))
         .route("/v1/auth/passkey/continue", post(continue_sign_in))
         // An attestation is a few KiB; the router's default is 8.
         .layer(DefaultBodyLimit::max(16 * 1024));
@@ -947,6 +951,213 @@ async fn claim_finish(
     }))
 }
 
+// Seamless OIDC-to-passkey upgrade right inside the provider sign-in callback.
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct UpgradeContext {
+    pub client_redirect: String,
+    pub client_state: String,
+    pub client_challenge: String,
+    pub issuer: String,
+    pub sid: Option<String>,
+}
+
+/// Starts a 15-minute upgrade ceremony after a provider sign-in for a member with no passkey,
+/// and returns the HTML page prompting them to register one before going back to Tiny.
+pub(crate) async fn start_upgrade(
+    pool: &PgPool,
+    user_id: &str,
+    provider_name: &str,
+    context: &UpgradeContext,
+) -> Result<Response, PasskeyError> {
+    let id = db::random_id();
+    let state_json = serde_json::to_value(context).map_err(|_| PasskeyError::Invalid)?;
+    db::begin_ceremony(
+        pool,
+        &NewCeremony {
+            kind: "upgrade",
+            id: &id,
+            state: Some(&state_json),
+            user: Some(user_id),
+            subject: None,
+            pending: None,
+            display_name: None,
+            secret: None,
+            ttl_secs: CONTINUE_SECS,
+        },
+    )
+    .await?;
+    let face = db::server_face(pool).await.ok();
+    let name = db::display_name_of(pool, user_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "your account".to_string());
+    let body = format!(
+        "<div id=\"form\" class=\"stack\">\n\
+         <p id=\"who\">This server is moving to built-in passkeys. Create one now for \
+         <strong>{name}</strong> so you can sign in without {provider}.</p>\n\
+         <button class=\"button\" id=\"upgrade\" type=\"button\">{KEY_ICON}Make my passkey\
+         </button>\n\
+         <p class=\"note\">Your passkey stays on your device. This server keeps only its public \
+         half. Your account, roles and messages stay as they are.</p>\n\
+         <button class=\"button quiet\" id=\"upgrade-skip\" type=\"button\">Skip for now\
+         </button>\n\
+         </div>\n{CODES}",
+        name = escape(&name),
+        provider = escape(provider_name),
+    );
+    Ok(render(
+        "Set up your passkey",
+        "upgrade",
+        &id,
+        face.as_ref(),
+        "Set up your passkey",
+        &body,
+    ))
+}
+
+async fn upgrade_begin(
+    State(pool): State<PgPool>,
+    Extension(sign_in): Extension<SignIn>,
+    body: Result<Json<StateBody>, JsonRejection>,
+) -> Result<Json<Options>, Failure> {
+    let passkeys = sign_in.passkeys();
+    let Json(body) = body.map_err(|_| bad("invalid"))?;
+    if !shaped(&body.state, 256) {
+        return Err(bad("expired"));
+    }
+    let peek = db::peek_upgrade(&pool, &body.state)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| bad("expired"))?;
+    let subject = match db::subject_of(&pool, &peek.user_id).await.map_err(failed)? {
+        Some(subject) => subject,
+        None => new_subject().to_string(),
+    };
+    let handle = Uuid::parse_str(&subject).map_err(|error| logged(error, "passkey subject"))?;
+    let existing = db::credential_ids_of(&pool, &peek.user_id)
+        .await
+        .map_err(failed)?;
+    let (challenge, registration) = passkeys
+        .webauthn
+        .start_passkey_registration(
+            handle,
+            &peek.display_name,
+            &peek.display_name,
+            exclusions(existing),
+        )
+        .map_err(|error| logged(error, "passkey challenge"))?;
+    let state_json =
+        serde_json::to_value(&registration).map_err(|error| logged(error, "passkey state"))?;
+    let cid = db::random_id();
+    db::begin_ceremony(
+        &pool,
+        &NewCeremony {
+            kind: "claim",
+            id: &cid,
+            state: Some(&state_json),
+            user: Some(&peek.user_id),
+            subject: Some(&subject),
+            pending: Some(&body.state),
+            display_name: None,
+            secret: None,
+            ttl_secs: CEREMONY_SECS,
+        },
+    )
+    .await
+    .map_err(failed)?;
+    Ok(Json(Options {
+        cid,
+        options: creation_options(&challenge),
+    }))
+}
+
+async fn upgrade_finish(
+    State(pool): State<PgPool>,
+    Extension(sign_in): Extension<SignIn>,
+    body: Result<Json<SignupFinish>, JsonRejection>,
+) -> Result<Json<Claimed>, Failure> {
+    let passkeys = sign_in.passkeys();
+    let Json(body) = body.map_err(|_| bad("invalid"))?;
+    if !shaped(&body.state, 256) {
+        return Err(bad("expired"));
+    }
+    // Verify the parent upgrade ceremony is still live and unbanned.
+    let peek = db::peek_upgrade(&pool, &body.state)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| bad("expired"))?;
+    let ceremony = spend(&pool, "claim", &body.cid, Some(&body.state)).await?;
+    let (Some(user), Some(subject)) = (ceremony.user_id.clone(), ceremony.subject.clone()) else {
+        return Err(bad("expired"));
+    };
+    if user != peek.user_id {
+        return Err(bad("expired"));
+    }
+    let registration = registration_state(&ceremony)?;
+    let made = Made::new(
+        passkeys
+            .webauthn
+            .finish_passkey_registration(&body.credential, &registration)
+            .map_err(|error| registration_failure(&error))?,
+    )?;
+    let codes = db::new_recovery_codes(RECOVERY_CODES);
+    let label = label(body.label.as_deref());
+    let seeded = db::attach_passkey(
+        &pool,
+        &PasskeyAttach {
+            user_id: &user,
+            subject: &subject,
+            credential: &made.credential(&label),
+            codes: &codes,
+        },
+    )
+    .await
+    .map_err(failed)?;
+    tracing::info!(user_id = %user, "passkey added during provider sign-in");
+    Ok(Json(Claimed {
+        codes: seeded.then_some(codes),
+    }))
+}
+
+async fn upgrade_continue(
+    State(pool): State<PgPool>,
+    body: Result<Json<StateBody>, JsonRejection>,
+) -> Result<Json<Redirect>, Failure> {
+    let Json(body) = body.map_err(|_| bad("invalid"))?;
+    if !shaped(&body.state, 256) {
+        return Err(bad("expired"));
+    }
+    let ceremony = db::take_ceremony(&pool, "upgrade", &body.state)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| bad("expired"))?;
+    let Some(user_id) = ceremony.user_id else {
+        return Err(bad("expired"));
+    };
+    let context: UpgradeContext = ceremony
+        .state
+        .and_then(|state| serde_json::from_value(state).ok())
+        .ok_or_else(|| bad("expired"))?;
+    let code = db::issue_code(
+        &pool,
+        &user_id,
+        &context.client_challenge,
+        &context.issuer,
+        context.sid.as_deref(),
+    )
+    .await
+    .map_err(|error| logged(error, "one-time code not saved"))?;
+    client_url(
+        &context.client_redirect,
+        &context.client_state,
+        &Outcome::Code(code),
+    )
+    .map(|redirect| Json(Redirect { redirect }))
+    .ok_or_else(unavailable)
+}
+
 // A signed-in person's own passkeys.
 
 /// What `/v1/me/passkeys` and the recovery-code calls refuse besides the usual.
@@ -1095,14 +1306,25 @@ struct Link {
 }
 
 /// A link for adding a passkey on another device: the claim page, for this account, good for an
-/// hour. Opening it needs nothing else, so it is only made for a recent sign-in.
+/// hour. Adding a second passkey requires a recent sign-in; a member with no passkey yet
+/// (migrating from an OIDC provider) can create their first passkey straight from an active
+/// session.
 async fn link_mine(
     State(pool): State<PgPool>,
     Extension(sign_in): Extension<SignIn>,
     headers: HeaderMap,
 ) -> Result<Json<Link>, Refusal> {
     let caller = person(&pool, &headers).await?;
-    recent(&pool, &headers).await?;
+    let has_passkey = !db::credential_ids_of(&pool, &caller.user_id)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "passkey credentials not read");
+            Refusal::Api(ApiError::Unavailable)
+        })?
+        .is_empty();
+    if has_passkey {
+        recent(&pool, &headers).await?;
+    }
     let token = db::random_id();
     db::claim_link_for_me(&pool, &caller, &token, SELF_LINK_SECS)
         .await

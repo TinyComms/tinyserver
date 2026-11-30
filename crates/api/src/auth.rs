@@ -486,14 +486,14 @@ async fn callback(
         }
     };
     // Passkeys only: a provider has proved who this is, and the community does not take it.
-    match effective(&pool, &sign_in).await {
+    let mode = match effective(&pool, &sign_in).await {
         Ok(db::SignInMethods::Passkey) => {
             tracing::info!(provider = %provider.id(), "sign-in refused: passkeys only");
             return back(Outcome::Error("passkey_only"));
         }
-        Ok(_) => {}
+        Ok(mode) => mode,
         Err(_) => return back(Outcome::Error("failed")),
-    }
+    };
     let signed_in = match db::sign_in(
         &pool,
         &verified.profile,
@@ -520,6 +520,44 @@ async fn callback(
             return back(Outcome::Error("failed"));
         }
     };
+    // When the community accepts built-in passkeys alongside this provider (`any`), prompt a
+    // member who does not have a passkey yet to create one right here before going back to Tiny.
+    if mode == db::SignInMethods::Any {
+        let needs_passkey = db::credential_ids_of(&pool, &signed_in.user_id)
+            .await
+            .is_ok_and(|ids| ids.is_empty());
+        if needs_passkey {
+            let context = crate::passkey::UpgradeContext {
+                client_redirect: pending.client_redirect.clone(),
+                client_state: pending.client_state.clone(),
+                client_challenge: pending.client_challenge.clone(),
+                issuer: verified.profile.issuer.clone(),
+                sid: verified.profile.sid.clone(),
+            };
+            match crate::passkey::start_upgrade(
+                &pool,
+                &signed_in.user_id,
+                provider.name(),
+                &context,
+            )
+            .await
+            {
+                Ok(page) => {
+                    tracing::info!(
+                        provider = %provider.id(),
+                        user_id = %signed_in.user_id,
+                        role = %signed_in.role,
+                        joined = signed_in.joined,
+                        "signed in at the provider; prompting passkey setup"
+                    );
+                    return page;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "passkey upgrade prompt skipped; issuing code directly");
+                }
+            }
+        }
+    }
     let issued = db::issue_code(
         &pool,
         &signed_in.user_id,

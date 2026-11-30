@@ -105,10 +105,20 @@ enum OperatorAction {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> std::process::ExitCode {
     dotenvy::dotenv().ok();
     let logs = log_policy::install(log_policy::LogPolicy::from_env());
 
+    match run(logs).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", log_policy::format_fatal(&format!("{error:#}")));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(logs: log_policy::LogGuard) -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Migrate => migrate().await?,
         Command::Bootstrap { owner_invite } => bootstrap(owner_invite).await?,

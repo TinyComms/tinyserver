@@ -1,0 +1,10 @@
+{
+  "id": "passkey-auto-upgrade",
+  "title": "Provider sign-in auto-prompts built-in passkey setup and first self-link works from an active session",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": ["server", "isolated-postgres"],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "API integration against a real Postgres covering seamless OIDC-to-passkey upgrade, skip fallback, and first-passkey self-link without recent-sign-in lockout",
+  "native_client_proof": "browser-served upgrade flow during OIDC callback and /v1/me/passkeys/link used by tinyclient"
+}

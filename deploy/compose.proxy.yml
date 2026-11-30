@@ -16,9 +16,10 @@
 
 services:
   tinyserver:
-    # Added to the media ports already published by compose.yml.
+    # Added to the media ports already published by compose.yml. Multi-tenant hosts set a unique
+    # TINYSERVER_HTTP_PORT per tenant so one reverse proxy (Caddy/nginx) routes every community.
     ports:
-      - "127.0.0.1:8080:8080/tcp"
+      - "127.0.0.1:${TINYSERVER_HTTP_PORT:-8080}:8080/tcp"
 
   tunnel:
     profiles: ["cloudflare"]

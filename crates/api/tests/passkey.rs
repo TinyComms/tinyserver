@@ -2412,3 +2412,170 @@ async fn custom_auth_pages_serve_tinyserver_branding_and_recovery_actions() {
     })
     .await;
 }
+
+/// Extracts `data-state="..."` from a server-rendered passkey HTML page.
+fn data_state(html: &str) -> String {
+    let needle = "data-state=\"";
+    let start = html.find(needle).expect("data-state") + needle.len();
+    let end = html[start..].find('"').expect("closing quote");
+    html[start..start + end].to_string()
+}
+
+#[tokio::test]
+async fn provider_sign_in_auto_upgrades_to_passkey_and_first_link_needs_no_reauth() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let owner_token = session(&db, &owner.user_id).await;
+        let provider = Provider::start().await;
+        let app = provider_app(&db, &provider).await;
+
+        let (status, body) = put_setup(&app, &owner_token, json!({"sign_in_methods": "any"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // 1. A member joins via the OIDC provider while `sign_in_methods = any`:
+        // `/v1/auth/callback` renders the seamless passkey upgrade screen directly.
+        let invite_a = invite(&db, &owner).await;
+        let (status, started) = Call::new(Method::POST, "/v1/auth/start")
+            .json(json!({
+                "redirect_uri": REDIRECT,
+                "code_challenge": db::s256(VERIFIER),
+                "code_challenge_method": "S256",
+                "state": "client-state-0123456789abcdef",
+                "provider": "default",
+                "invite": invite_a,
+            }))
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let url = started["authorize_url"].as_str().expect("url");
+        let (code, state) =
+            provider.authorize(url, oidc::Person::new("ada"), oidc::Tamper::default());
+        let (status, _, html) = page(
+            &app,
+            &format!("/v1/auth/callback?code={code}&state={state}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains("data-mode=\"upgrade\""), "{html}");
+        assert!(html.contains("id=\"upgrade\""), "{html}");
+        assert!(html.contains("id=\"upgrade-skip\""), "{html}");
+        let upgrade_state = data_state(&html);
+
+        // Cancelling once and retrying `upgrade/begin` still works.
+        let (status, _) = Call::new(Method::POST, "/v1/auth/passkey/upgrade/begin")
+            .json(json!({"state": upgrade_state}))
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, begun) = Call::new(Method::POST, "/v1/auth/passkey/upgrade/begin")
+            .json(json!({"state": upgrade_state}))
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{begun}");
+        let mut device = Device::new();
+        let credential = device.register(&begun["options"]);
+        let credential_id = credential["id"].as_str().expect("id").to_string();
+        let (status, finished) = Call::new(Method::POST, "/v1/auth/passkey/upgrade/finish")
+            .json(json!({
+                "state": upgrade_state,
+                "cid": begun["cid"],
+                "credential": credential,
+            }))
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{finished}");
+        assert_eq!(
+            finished["codes"].as_array().expect("codes").len(),
+            db::RECOVERY_CODES
+        );
+
+        let (status, cont) = Call::new(Method::POST, "/v1/auth/passkey/upgrade/continue")
+            .json(json!({"state": upgrade_state}))
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{cont}");
+        let (_ada_oidc_token, ada_id) =
+            redeem(&app, cont["redirect"].as_str().expect("redirect")).await;
+
+        // Ada now has a native passkey and can sign in directly with it.
+        let subject = db::subject_of(&db.runtime, &ada_id)
+            .await
+            .expect("subject")
+            .expect("passkey identity");
+        let (status, pk_login) = sign_in(&app, &mut device, &credential_id, &subject).await;
+        assert_eq!(status, StatusCode::OK, "{pk_login}");
+        let (pk_token, pk_user) =
+            redeem(&app, pk_login["redirect"].as_str().expect("redirect")).await;
+        assert_eq!(pk_user, ada_id);
+        let (status, mine) = Call::new(Method::GET, "/v1/me/passkeys")
+            .token(&pk_token)
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{mine}");
+        assert_eq!(mine["passkeys"].as_array().expect("list").len(), 1);
+
+        // Once Ada already has a passkey, signing in through the provider redirects straight back.
+        let (status, started) = start_naming(&app, Some("default")).await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let (code, state) = provider.authorize(
+            started["authorize_url"].as_str().expect("url"),
+            oidc::Person::new("ada"),
+            oidc::Tamper::default(),
+        );
+        let (status, headers, _) = page(
+            &app,
+            &format!("/v1/auth/callback?code={code}&state={state}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert!(redirect_pairs(&headers).contains_key("code"));
+
+        // 2. Another member skips for now; they still get signed in, and even weeks later their
+        // active session can mint a first-passkey self-link without `recent_sign_in_required`.
+        let invite_b = invite(&db, &owner).await;
+        let (status, started) = Call::new(Method::POST, "/v1/auth/start")
+            .json(json!({
+                "redirect_uri": REDIRECT,
+                "code_challenge": db::s256(VERIFIER),
+                "code_challenge_method": "S256",
+                "state": "client-state-0123456789abcdef",
+                "provider": "default",
+                "invite": invite_b,
+            }))
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let (code, state) = provider.authorize(
+            started["authorize_url"].as_str().expect("url"),
+            oidc::Person::new("bo"),
+            oidc::Tamper::default(),
+        );
+        let (status, _, html) = page(
+            &app,
+            &format!("/v1/auth/callback?code={code}&state={state}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let skip_state = data_state(&html);
+        let (status, cont) = Call::new(Method::POST, "/v1/auth/passkey/upgrade/continue")
+            .json(json!({"state": skip_state}))
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{cont}");
+        let (bo_token, _bo_id) = redeem(&app, cont["redirect"].as_str().expect("redirect")).await;
+
+        sqlx::query("UPDATE sessions SET created_at = now() - interval '3 weeks'")
+            .execute(&db.owner)
+            .await
+            .expect("age session");
+        let (status, link) = Call::new(Method::POST, "/v1/me/passkeys/link")
+            .token(&bo_token)
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::OK, "first passkey link allowed: {link}");
+        assert!(link["url"]
+            .as_str()
+            .is_some_and(|u| u.contains("/v1/auth/passkey/claim#")));
+    })
+    .await;
+}

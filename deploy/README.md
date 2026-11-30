@@ -171,7 +171,21 @@ TCP streams are capped at 256 in all and 16 from one address. One that sends no 
 
 ## Without Cloudflare
 
-Nothing in tinyserver needs Cloudflare. It is a plain HTTP server on `BIND` (inside the container, port 8080). `compose.yml` happens to carry cloudflared as the way to reach it from the internet. If you use something else, `compose.proxy.yml` turns cloudflared off and publishes port 8080 on the host's loopback for your proxy:
+Nothing in tinyserver needs Cloudflare or Pocket ID. For a new passkey-only community behind your
+own reverse proxy with minimal logging (the recommended TinyCloud stack):
+
+```
+docker compose -f compose.yml -f compose.passkey.yml -f compose.proxy.yml -f compose.nologs.yml -f scan-off.yml up -d
+```
+
+Put `AUTH_PUBLIC_URL=https://unused.invalid` and `TUNNEL_TOKEN=unused` in `.env` so compose can
+parse `compose.yml` while `pocket-id` and `tunnel` stay disabled. To keep Pocket ID or `clamd`,
+omit `compose.passkey.yml` or `scan-off.yml`. `compose.nologs.yml` sets `TINYSERVER_LOG_LEVEL=warn`,
+turns off the in-memory debug ring and bundle export, and runs Postgres with
+`log_min_messages=warning` and `log_error_verbosity=terse`.
+
+If you use only `compose.proxy.yml` on top of `compose.yml`, it turns cloudflared off and publishes
+port 8080 (or `TINYSERVER_HTTP_PORT`) on the host's loopback for your proxy:
 
 ```
 docker compose -f compose.yml -f compose.proxy.yml up -d

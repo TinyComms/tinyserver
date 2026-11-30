@@ -339,6 +339,35 @@
     });
   }
 
+  function finishUpgrade() {
+    run('Going back to Tiny…', function () {
+      return post('/v1/auth/passkey/upgrade/continue', { state: state }).then(function (result) {
+        location.assign(result.redirect);
+      });
+    });
+  }
+
+  function upgrade() {
+    run('Waiting for your passkey…', function () {
+      return post('/v1/auth/passkey/upgrade/begin', { state: state }).then(function (begun) {
+        return create(begun.options).then(function (credential) {
+          return post('/v1/auth/passkey/upgrade/finish', {
+            state: state,
+            cid: begun.cid,
+            credential: made(credential)
+          });
+        });
+      }).then(function (result) {
+        if (result.codes && result.codes.length > 0) {
+          showCodes('Your passkey is ready. Save these recovery codes somewhere safe, such as a password manager.', result.codes, finishUpgrade);
+        } else {
+          busy = false;
+          finishUpgrade();
+        }
+      });
+    });
+  }
+
   function bind(id, handler) {
     var element = $(id);
     if (element) {
@@ -358,9 +387,17 @@
     }
   }
 
+  if (mode === 'upgrade') {
+    bind('upgrade-skip', finishUpgrade);
+  }
+
   if (!window.PublicKeyCredential || !navigator.credentials) {
     say('This browser cannot use passkeys. Try another browser or device.', true);
     buttons(true);
+    var skipBtn = $('upgrade-skip');
+    if (skipBtn) {
+      skipBtn.disabled = false;
+    }
     return;
   }
 
@@ -370,6 +407,8 @@
     bind('recover', recover);
     bindEnter('name', signUp);
     bindEnter('code', recover);
+  } else if (mode === 'upgrade') {
+    bind('upgrade', upgrade);
   } else if (mode === 'claim') {
     // The token is in the address after the #, which the browser never sends anywhere. Read it
     // and take it out of the address bar and history.
