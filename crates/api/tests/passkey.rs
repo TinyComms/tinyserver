@@ -1888,7 +1888,7 @@ async fn a_database_that_runs_the_migrations_twice_keeps_one_set_of_functions() 
         .fetch_one(&db.owner)
         .await
         .expect("functions");
-        assert_eq!(functions, 21);
+        assert_eq!(functions, 22);
         // None is open to the world, and each is for the runtime role only.
         let open: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_proc p
