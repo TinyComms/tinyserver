@@ -1615,7 +1615,17 @@ async fn signin_page(
     )
 }
 
-async fn claim_page() -> Response {
+/// The app link that opens Tiny and signs in to this server, `tinyclient://signin#<origin>`.
+/// It carries no secret: only the address, which the app confirms before signing in.
+pub fn app_signin_link(public_url: &str) -> String {
+    let origin = Url::parse(public_url)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|_| public_url.trim_end_matches('/').to_string());
+    format!("tinyclient://signin#{origin}")
+}
+
+async fn claim_page(Extension(sign_in): Extension<SignIn>) -> Response {
+    let open = escape(&app_signin_link(sign_in.public_url()));
     let body = format!(
         "<div id=\"form\" class=\"stack\">\n\
          <p id=\"who\">Checking your link…</p>\n\
@@ -1626,6 +1636,9 @@ async fn claim_page() -> Response {
          </div>\n{CODES}\n\
          <section id=\"done\" class=\"stack\" hidden>\n\
          <p class=\"done-card\">All set. Open Tiny and sign in with your passkey.</p>\n\
+         <a class=\"button\" id=\"open-tiny\" href=\"{open}\">Open Tiny</a>\n\
+         <p class=\"note\">No Tiny yet? <a id=\"get-tiny\" href=\"https://tinyclient.io/\">Get \
+         Tiny</a></p>\n\
          </section>"
     );
     // The server's name is filled in by the script once the link is checked: until then this
@@ -1643,8 +1656,8 @@ async fn claim_page() -> Response {
 #[cfg(test)]
 mod tests {
     use super::{
-        claim_url, creation_options, digest, display_name, label, page_url, request_options,
-        shaped, POLICY, SCRIPT,
+        app_signin_link, claim_url, creation_options, digest, display_name, label, page_url,
+        request_options, shaped, POLICY, SCRIPT,
     };
     use serde_json::json;
 
@@ -1656,6 +1669,24 @@ mod tests {
             "https://chat.example.org/v1/auth/passkey/claim#abc_DEF-123"
         );
         assert!(!url.split('#').next().unwrap_or("").contains("abc_DEF"));
+    }
+
+    #[test]
+    fn the_app_link_carries_only_the_origin() {
+        for public in [
+            "https://chat.example.org",
+            "https://Chat.Example.org/",
+            "https://chat.example.org:443",
+        ] {
+            assert_eq!(
+                app_signin_link(public),
+                "tinyclient://signin#https://chat.example.org"
+            );
+        }
+        assert_eq!(
+            app_signin_link("http://192.168.1.5:8080"),
+            "tinyclient://signin#http://192.168.1.5:8080"
+        );
     }
 
     #[test]
