@@ -713,6 +713,20 @@ async fn favicon() -> Response {
         .into_response()
 }
 
+/// The tinyclient.io top bar every page here starts with. The mark is inline: these pages load
+/// nothing.
+pub(crate) const TOP_BAR: &str = "<header class=\"top\"><div class=\"top-in\">\
+<a class=\"top-brand\" href=\"https://tinyclient.io/\"><svg viewBox=\"0 0 1024 1024\" aria-hidden=\"true\">\
+<defs><linearGradient id=\"tc-plate\" x1=\"0\" y1=\"100\" x2=\"0\" y2=\"924\" gradientUnits=\"userSpaceOnUse\">\
+<stop offset=\"0\" stop-color=\"#4f8cff\"/><stop offset=\"1\" stop-color=\"#1f56d6\"/></linearGradient></defs>\
+<rect x=\"100\" y=\"100\" width=\"824\" height=\"824\" rx=\"186\" fill=\"url(#tc-plate)\"/>\
+<g transform=\"translate(512 512) scale(1.24) translate(-512 -512)\"><path fill=\"#fff\" \
+d=\"M422 282 H602 A160 160 0 0 1 762 442 V562 A160 160 0 0 1 602 722 H280 A18 18 0 0 1 262 704 V442 A160 160 0 0 1 422 282 Z\"/>\
+<path transform=\"translate(-22 -2)\" fill=\"none\" stroke=\"#2f6feb\" stroke-width=\"74\" stroke-linecap=\"round\" \
+stroke-linejoin=\"round\" d=\"M430 384 V578 Q430 624 476 624 H470 M386 488 H476 M661.5 505.5 A68 68 0 1 0 661.5 606.5\"/>\
+</g></svg>tinyclient</a><nav aria-label=\"tinyclient.io\"><a href=\"https://tinyclient.io/docs/\">Docs</a>\
+<a href=\"https://tinyclient.io/tinyserver.html\">Tiny server</a></nav></div></header>";
+
 /// The one stylesheet every page here carries, inline. The policy allows exactly it.
 pub(crate) const STYLE: &str =
     ":root{color-scheme:dark light;--bg:#121315;--canvas:#18191c;--card:#1b1d21;\
@@ -730,17 +744,25 @@ pub(crate) const STYLE: &str =
 --shadow:0 0 0 1px rgba(15,20,30,.09),0 10px 28px rgba(15,20,30,.08),0 28px 64px rgba(15,20,30,.1)}}\
 *,*::before,*::after{box-sizing:border-box}\
 html{min-height:100%}\
-body{margin:0;min-height:100svh;padding:1.5rem 1.25rem;font:15px/1.55 system-ui,-apple-system,\
+body{margin:0;min-height:100svh;padding:0;font:15px/1.55 system-ui,-apple-system,\
 BlinkMacSystemFont,'Segoe UI',Roboto,'Noto Sans',sans-serif;color:var(--text);\
-background-color:var(--bg);\
-background-image:radial-gradient(ellipse 80% 55% at 50% -10%,var(--glow),transparent 70%),\
-radial-gradient(circle at 85% 92%,var(--glow-sub),transparent 45%),\
-radial-gradient(var(--dot) 1px,transparent 1px);\
-background-size:100% 100%,100% 100%,24px 24px;\
-display:flex;flex-direction:column;align-items:center;justify-content:center;\
+background:var(--bg);display:flex;flex-direction:column;align-items:center;\
 -webkit-font-smoothing:antialiased}\
-main{width:100%;max-width:26rem;margin:auto;padding:2rem 2rem 1.4rem;background:var(--card);\
-border-radius:16px;box-shadow:var(--shadow)}\
+.top{align-self:stretch;position:sticky;top:0;z-index:5;border-bottom:1px solid var(--line);\
+background:color-mix(in srgb,var(--bg) 72%,transparent);\
+-webkit-backdrop-filter:saturate(180%) blur(16px);backdrop-filter:saturate(180%) blur(16px)}\
+.top-in{display:flex;align-items:center;gap:24px;height:60px;max-width:1120px;margin:0 auto;\
+padding:0 24px}\
+.top-brand{display:inline-flex;align-items:center;gap:10px;color:var(--text);font-weight:600;\
+font-size:17px;letter-spacing:-.01em;text-decoration:none}\
+.top-brand svg{width:28px;height:28px;flex:none}\
+.top nav{display:flex;gap:4px;margin-left:auto}\
+.top nav a{color:var(--soft);font-size:14px;padding:6px 10px;border-radius:6px;\
+text-decoration:none;white-space:nowrap}\
+.top nav a:hover{color:var(--text);background:rgba(127,127,127,.12)}\
+@media (max-width:520px){.top-in{padding:0 16px;gap:12px}.top nav a{padding:6px;font-size:13.5px}}\
+main{width:calc(100% - 2.5rem);max-width:26rem;margin:2.5rem auto;padding:2rem 2rem 1.4rem;\
+background:var(--card);border-radius:16px;box-shadow:var(--shadow)}\
 h1{font-size:1.35rem;line-height:1.25;letter-spacing:-.015em;margin:0 0 .75rem}\
 p{margin:.5rem 0 1rem;color:var(--soft)}\
 .choice{display:flex;flex-direction:column;gap:.65rem;margin-top:1.5rem}\
@@ -794,7 +816,7 @@ fn html(status: StatusCode, title: &str, body: &str) -> Response {
          <meta name=\"theme-color\" content=\"#121315\" media=\"(prefers-color-scheme: dark)\">\n\
          <meta name=\"theme-color\" content=\"#f4f6fa\" media=\"(prefers-color-scheme: light)\">\n\
          <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n\
-         <title>{title}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n<main>\n\
+         <title>{title}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n{TOP_BAR}\n<main>\n\
          <h1>{title}</h1>\n{body}\n<footer class=\"by\">{TINY_MARK_SVG}<span>TinyServer</span></footer>\n\
          </main>\n</body>\n</html>\n"
     );
