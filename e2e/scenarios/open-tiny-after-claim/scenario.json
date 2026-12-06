@@ -1,0 +1,10 @@
+{
+  "id": "open-tiny-after-claim",
+  "title": "The passkey claim page ends on an Open Tiny button that signs in to this server, and a Get Tiny link",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": ["server", "isolated-postgres"],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "API integration against a real Postgres, checking the served claim page's done state and CSP",
+  "native_client_proof": "the button's tinyclient://signin link is handled by tinyclient branch feat/signin-app-link (e2e/scenarios/signin-app-link there); released clients ignore the link, and Get Tiny still works"
+}

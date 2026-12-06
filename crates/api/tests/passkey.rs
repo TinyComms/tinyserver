@@ -869,6 +869,19 @@ async fn a_claim_link_puts_a_passkey_on_an_existing_account_and_changes_nothing_
         assert!(html.contains("data-mode=\"claim\""));
         assert!(!html.contains(&token));
         assert!(headers.get(header::CONTENT_SECURITY_POLICY).is_some());
+        // Once the passkey is made, the way on opens the app and signs in to this server.
+        let done = &html[html.find("id=\"done\"").expect("done section")..];
+        assert!(
+            done.contains(&format!(
+                "<a class=\"button\" id=\"open-tiny\" href=\"tinyclient://signin#{}\">Open Tiny</a>",
+                ORIGIN
+            )),
+            "{done}"
+        );
+        assert!(
+            done.contains("<a id=\"get-tiny\" href=\"https://tinyclient.io/\">Get Tiny</a>"),
+            "{done}"
+        );
 
         let (status, who) = Call::new(Method::POST, "/v1/auth/passkey/claim/peek")
             .json(json!({"token": token}))

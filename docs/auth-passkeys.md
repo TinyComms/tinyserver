@@ -83,6 +83,8 @@ The sign-in and claim pages are served by the community's own tinyserver, at `TI
 
 Each page shows the server's own name and icon, with a small TinyServer mark, so a person can see which community they are signing in to. The server's name and icon are otherwise members-only, so the pages show them only to someone who holds a live sign-in (started from Tiny) or a claim link the owner made. A visitor who only knows the address, or has an expired state, is shown nothing about it. The icon travels inside the page as an image (`img-src data:`), never fetched from anywhere.
 
+Once a claim page has made its passkey, it ends on **Open Tiny**: a link to `tinyclient://signin#<origin of TINYSERVER_PUBLIC_URL>`. An installed tinyclient opens on this server, adds it if it is new (the person confirms the address first), and starts sign-in, which ends in the passkey prompt. The link carries no secret. A quiet **Get Tiny** link to https://tinyclient.io/ is under it for someone without the app. A tinyclient from before the link only opens, without starting sign-in.
+
 ## 6. The relying party: do not change it later
 
 A passkey works only for the relying party id it was made for. By default that is the host of `TINYSERVER_PUBLIC_URL`, for example `chat.example.org`. If the community later moves to another host, **every passkey stops working**, and everyone needs a recovery code or a new claim link.
