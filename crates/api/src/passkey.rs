@@ -42,7 +42,7 @@ use webauthn_rs::prelude::{
 };
 
 use crate::auth::{
-    client_url, effective, escape, expired, server_trouble, Outcome, STYLE, TINY_MARK_SVG,
+    client_url, effective, escape, expired, server_trouble, Outcome, STYLE, TINY_MARK_SVG, TOP_BAR,
 };
 use crate::community::{caller, lift, ApiError};
 use crate::oidc::{ConfigError, SignIn};
@@ -1360,7 +1360,7 @@ static SCRIPT: LazyLock<String> =
 static PAGE_STYLE: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{STYLE}\
-         main{{max-width:26rem;padding:2rem 2rem 1.4rem}}\
+         main{{max-width:38rem;padding:2rem 2.25rem 1.4rem}}\
          .brand{{display:flex;align-items:center;gap:.95rem;margin:0 0 1.6rem;\
          padding-bottom:1.25rem;border-bottom:1px solid var(--line)}}\
          .mark{{flex:none;width:3.35rem;height:3.35rem;border-radius:14px;overflow:hidden;\
@@ -1392,11 +1392,11 @@ static PAGE_STYLE: LazyLock<String> = LazyLock::new(|| {
          user-select:none}}\
          .more summary:hover{{color:var(--text)}}\
          .more .stack{{margin-top:.9rem}}\
-         pre{{margin:0;font:14px/1.85 ui-monospace,'SF Mono',SFMono-Regular,Menlo,Consolas,monospace;\
-         background:var(--surface);color:var(--text);padding:.9rem 1rem;border-radius:10px;\
+         pre{{margin:0;font:13px/1.85 ui-monospace,'SF Mono',SFMono-Regular,Menlo,Consolas,monospace;\
+         background:var(--surface);color:var(--text);padding:.9rem 1.1rem;border-radius:10px;\
          overflow-x:auto;border:1px solid var(--border);user-select:all;column-count:2;\
-         column-gap:1.25rem}}\
-         @media (max-width:420px){{pre{{column-count:1}}}}\
+         column-gap:2rem}}\
+         @media (max-width:620px){{pre{{column-count:1}}}}\
          .code-actions{{display:grid;grid-template-columns:1fr 1fr;gap:.55rem}}\
          .ack{{display:flex;align-items:flex-start;gap:.6rem;padding:.75rem .85rem;\
          border-radius:10px;background:var(--surface);border:1px solid var(--border);\
@@ -1489,7 +1489,7 @@ fn render(
          media=\"(prefers-color-scheme: dark)\">\n<meta name=\"theme-color\" content=\"#f4f6fa\" \
          media=\"(prefers-color-scheme: light)\">\n<link rel=\"icon\" href=\"/favicon.svg\" \
          type=\"image/svg+xml\">\n<title>{title}</title>\n<style>{style}</style>\n</head>\n<body>\n\
-         <main data-mode=\"{mode}\" data-state=\"{state}\">\n{brand}\n{body}\n\
+         {TOP_BAR}\n<main data-mode=\"{mode}\" data-state=\"{state}\">\n{brand}\n{body}\n\
          <p id=\"status\" class=\"note\" role=\"status\" aria-live=\"polite\"></p>\n\
          <noscript><p class=\"alert\">Passkeys need JavaScript. Turn it on for this page.</p>\
          </noscript>\n<footer class=\"by\">{TINY_MARK_SVG}<span>TinyServer</span></footer>\n\
