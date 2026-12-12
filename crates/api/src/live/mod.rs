@@ -66,7 +66,7 @@ pub struct Limits {
     pub call_egress_kbps: Option<u32>,
     /// Receive audio slots per listener (default 11), used to project audio egress.
     pub call_audio_slots: usize,
-    /// Joins and leaves one socket may make at once, and how often it gets one more back.
+    /// Joins and leaves per socket. A media join starts a separate offer budget of the same size.
     pub call_move_burst: u32,
     pub call_move_every: Duration,
     /// `call.watch` updates one socket may send at once, and how often it gets one more back.

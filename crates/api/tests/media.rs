@@ -636,7 +636,7 @@ async fn rapid_offers_get_slow_down() {
         let cast = cast(&db).await;
         let ws = socket(&cast, &cast.owner).await;
         let mut a = dial(ws, &cast.owner.0, &cast.lobby, b'A').await;
-        // The join took one of five; four offers pass the rate and fail as SDP.
+        // Joining doesn't spend an offer. Malformed offers still spend the full burst.
         let mut codes = Vec::new();
         for n in 0..6 {
             let offer = json!({"type": "call.offer", "ref": n, "sdp": "v=0"});
@@ -650,10 +650,31 @@ async fn rapid_offers_get_slow_down() {
                 "bad_sdp",
                 "bad_sdp",
                 "bad_sdp",
-                "slow_down",
+                "bad_sdp",
                 "slow_down"
             ]
         );
+        let leave = answer(&mut a.ws, json!({"type": "call.leave", "ref": "l"})).await;
+        assert_eq!(leave["type"], "ok", "an offer limit must not block hangup");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn back_to_back_calls_can_toggle_both_tracks_and_leave() {
+    run(|db| async move {
+        let cast = cast(&db).await;
+        let mut ws = socket(&cast, &cast.owner).await;
+        for room in [&cast.lobby, &cast.other] {
+            let mut caller = dial(ws, &cast.owner.0, room, b'A').await;
+            camera(&mut caller, true).await;
+            assert_eq!(share(&mut caller, true).await["type"], "call.answer");
+            assert_eq!(share(&mut caller, false).await["type"], "call.answer");
+            camera(&mut caller, false).await;
+            ws = caller.ws;
+            let leave = answer(&mut ws, json!({"type": "call.leave", "ref": "l"})).await;
+            assert_eq!(leave, json!({"type": "ok", "ref": "l"}));
+        }
     })
     .await;
 }
@@ -1222,6 +1243,36 @@ async fn a_direct_call_carries_voice_one_picture_and_ends_for_both() {
             assert_eq!(peer["room_id"], room_id.as_str());
             assert_eq!(peer["direct_id"], direct_id.as_str());
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_direct_sharer_recovers_the_current_viewer_list_after_a_socket_gap() {
+    run(|db| async move {
+        let (server, direct_id, ring_id, token, mut a, mut b) = accepted_pair(&db).await;
+        let viewers =
+            |frame: &Value| (frame["type"] == "call.share_viewers").then(|| frame.clone());
+        assert_eq!(share(&mut a, true).await["type"], "call.answer");
+        sees_share(&mut b, &a.user_id, b'A').await;
+        let live = until(&mut a.ws, viewers).await;
+        assert_eq!(live["direct_id"], direct_id);
+        assert_eq!(live["room_id"], format!("d:{ring_id}"));
+        assert_eq!(live["user_ids"], json!([b.user_id]));
+
+        // Neither peer renegotiates or rejoins. No fresh SFU event will repair a missed list.
+        drop(a.ws);
+        let (mut socket, _) = connect(&server, &token, None).await;
+        assert_eq!(until(&mut socket, viewers).await, live);
+        drop(socket);
+        let off = json!({"type": "call.quality", "video": "off", "ref": "pause"});
+        assert_eq!(answer(&mut b.ws, off).await["type"], "ok");
+        video_slot(&mut b.ws, &b.call_id, None).await;
+        goes_quiet(&b).await;
+        let (mut socket, _) = connect(&server, &token, None).await;
+        let restored = until(&mut socket, viewers).await;
+        assert_eq!(restored["direct_id"], direct_id);
+        assert_eq!(restored["user_ids"], json!([]));
     })
     .await;
 }

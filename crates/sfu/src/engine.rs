@@ -1219,6 +1219,7 @@ impl Engine {
             return;
         }
         let mut seen_slots = Vec::with_capacity(subs.len());
+        let mut keep_showing = vec![false; peer.screens.len()];
         let mut seen_sources: Vec<(&str, VideoKind)> = Vec::with_capacity(subs.len());
         let mut main_entry: Option<WatchEntry> = None;
         let mut tile_entries: Vec<WatchEntry> = Vec::with_capacity(subs.len());
@@ -1247,6 +1248,7 @@ impl Engine {
                         let _ = reply.send(Err(Refused::BadFrame));
                         return;
                     }
+                    keep_showing[slot] = true;
                 }
                 WatchTarget::Source { user_id, kind } => {
                     if user_id == &peer.user_id || !room_users.contains(&user_id.as_str()) {
@@ -1259,6 +1261,16 @@ impl Engine {
                         return;
                     }
                     seen_sources.push(key);
+                    keep_showing[slot] =
+                        peer.screens[slot]
+                            .showing
+                            .is_some_and(|(publisher, layer)| {
+                                layer.kind() == *kind
+                                    && self
+                                        .peers
+                                        .get(&publisher)
+                                        .is_some_and(|p| p.user_id == *user_id)
+                            });
                 }
             }
             let entry = WatchEntry {
@@ -1280,8 +1292,21 @@ impl Engine {
         }
         ordered.extend(tile_entries);
 
+        // Only change slots after validating the whole request. A packet can arrive
+        // before the next plan. Revoke old targets now, even if the replacement never
+        // produces a keyframe. Automatic speaker and camera layer switches stay seamless.
+        let mut changed = false;
         if let Some(peer) = self.peers.get_mut(&id) {
             peer.watch = Some(ordered);
+            for (screen, keep) in peer.screens.iter_mut().zip(keep_showing) {
+                screen.wanted = None;
+                if !keep {
+                    changed |= screen.showing.take().is_some();
+                }
+            }
+        }
+        if changed {
+            self.tell_slots(id);
         }
         self.replan = true;
         let _ = reply.send(Ok(()));
@@ -1611,11 +1636,7 @@ impl Engine {
             self.peers.get(&publisher).map(|publisher| VideoSlot {
                 mid: screen.mid.to_string(),
                 user_id: publisher.user_id.clone(),
-                kind: if layer == Layer::Share {
-                    VideoKind::Share
-                } else {
-                    VideoKind::Camera
-                },
+                kind: layer.kind(),
                 layer,
             })
         };

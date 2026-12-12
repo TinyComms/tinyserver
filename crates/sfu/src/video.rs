@@ -75,6 +75,13 @@ pub enum Layer {
 }
 
 impl Layer {
+    pub(crate) fn kind(self) -> VideoKind {
+        match self {
+            Self::High | Self::Low => VideoKind::Camera,
+            Self::Share => VideoKind::Share,
+        }
+    }
+
     pub(crate) fn of_rid(rid: Option<&str>) -> Self {
         match rid {
             Some("l") => Self::Low,

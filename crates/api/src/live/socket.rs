@@ -298,6 +298,7 @@ async fn serve(
     recheck.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut bucket = Bucket::new(limits.messages_per_second, limits.message_burst);
     let mut moves = Moves::new(limits.call_move_burst, limits.call_move_every);
+    let mut offers = Moves::new(limits.call_move_burst, limits.call_move_every);
     let mut watches = Moves::new(limits.call_watch_burst, limits.call_watch_every);
     let mut rekeys = Moves::new(limits.e2ee_rekey_burst, limits.e2ee_rekey_every);
     let mut rings = Moves::new(RING_BURST, RING_EVERY);
@@ -306,6 +307,7 @@ async fn serve(
         conn,
         bucket: &mut bucket,
         moves: &mut moves,
+        offers: &mut offers,
         watches: &mut watches,
         rekeys: &mut rekeys,
         rings: &mut rings,
@@ -460,6 +462,8 @@ struct Asking<'a> {
     conn: u64,
     bucket: &'a mut Bucket,
     moves: &'a mut Moves,
+    /// Camera and share renegotiation must not stop a caller leaving or joining.
+    offers: &'a mut Moves,
     /// `call.watch` updates. Separate and more generous than joins/offers.
     watches: &'a mut Moves,
     /// End-to-end encryption key packages and `invalid`s.
@@ -547,7 +551,16 @@ async fn receive(
             Ok(()) => return Ok(()),
             Err(code) => Err(code),
         },
-        "call.join" => call_join(hub, me, asking, room_id, direct_id, group_id, sdp, e2ee).await?,
+        "call.join" => {
+            let joined =
+                call_join(hub, me, asking, room_id, direct_id, group_id, sdp, e2ee).await?;
+            // Only a successful media join starts a new offer budget. The socket's
+            // join/leave budget still bounds how often this can happen.
+            if matches!(joined, Ok(Done::Answer(_))) {
+                *asking.offers = Moves::new(hub.limits.call_move_burst, hub.limits.call_move_every);
+            }
+            joined
+        }
         "call.ring" => call_ring(hub, me, asking, direct_id).await?,
         "call.accept" => call_accept(hub, me, asking, direct_id).await?,
         "call.decline" => call_decline(hub, me, asking, direct_id).await?,
@@ -1282,7 +1295,7 @@ async fn call_offer(hub: &Hub, me: &Me, asking: &mut Asking<'_>, sdp: Option<&st
     let Some(media) = &hub.media else {
         return Err(Refused::NoMedia.code());
     };
-    if !asking.moves.take() {
+    if !asking.offers.take() {
         return Err("slow_down");
     }
     let Some(call_id) = hub.call_of(&me.user_id) else {

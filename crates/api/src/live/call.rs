@@ -162,8 +162,8 @@ pub(crate) struct Moderation {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Regained {
     pub call_id: Option<String>,
-    /// `call.e2ee` frames that came while no socket held the seat, in order. The seat keeps them
-    /// until `delivered`, so a socket that fails on the way hands them to the next one.
+    /// Held `call.e2ee` frames in order, then the active share's latest viewer snapshot.
+    /// A socket that fails on the way hands them to the next one.
     pub frames: Vec<Arc<str>>,
 }
 
@@ -188,6 +188,8 @@ struct Seat {
     camera: bool,
     /// They hold the room's screen share, as the SFU's last answer said.
     sharing: bool,
+    /// One replaceable snapshot for this media seat, including an empty viewer list.
+    share_viewers: Option<Arc<str>>,
     access: Access,
     priority: bool,
     /// Joined with `e2ee`: their app can encrypt end to end.
@@ -358,6 +360,7 @@ impl Calls {
             if seat.room_id == room_id {
                 seat.conn = Some(conn);
                 seat.call_id = call_id;
+                seat.share_viewers = None;
                 seat.access = access;
                 seat.held.clear();
                 seat.contested = false;
@@ -393,6 +396,7 @@ impl Calls {
                 deafened: false,
                 camera: false,
                 sharing: false,
+                share_viewers: None,
                 access,
                 priority: false,
                 e2ee,
@@ -619,7 +623,18 @@ impl Calls {
         }
         seat.camera = camera;
         seat.sharing = sharing;
+        if !sharing {
+            seat.share_viewers = None;
+        }
         Some(self.state(user_id))
+    }
+
+    /// The SFU reports changes only. Keep the last frame across a socket gap, separately
+    /// from the bounded queue of encryption messages. It can arrive before the SDP answer.
+    pub fn remember_viewers(&mut self, user_id: &str, frame: Arc<str>) {
+        if let Some(seat) = self.seats.get_mut(user_id) {
+            seat.share_viewers = Some(frame);
+        }
     }
 
     /// Who shares their screen in `room_id`'s call.
@@ -638,6 +653,7 @@ impl Calls {
             return None;
         }
         seat.sharing = false;
+        seat.share_viewers = None;
         let call_id = seat.call_id.clone();
         Some((call_id, self.state(user_id)))
     }
@@ -701,9 +717,13 @@ impl Calls {
         }
         seat.conn = Some(conn);
         seat.contested = false;
+        let mut frames = seat.held.clone();
+        if seat.sharing {
+            frames.extend(seat.share_viewers.iter().cloned());
+        }
         Some(Regained {
             call_id: seat.call_id.clone(),
-            frames: seat.held.clone(),
+            frames,
         })
     }
 

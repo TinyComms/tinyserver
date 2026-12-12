@@ -1,0 +1,14 @@
+{
+  "id": "share-switch-reconnect",
+  "title": "Switching off a screen releases it while a camera starts, and reconnecting restores the current viewers",
+  "platforms": ["windows", "macos", "linux"],
+  "not_applicable": {
+    "android": "The released video probe runs a pair of desktop chatd and mediad processes.",
+    "ios": "The released video probe runs a pair of desktop chatd and mediad processes."
+  },
+  "needs": ["server", "isolated-postgres", "two-people"],
+  "release": false,
+  "driver": "run.sh",
+  "client": "Last released tinyclient driver. Use feature/317-tiny-video-stage mediad while v0.2.102 cannot report watched camera streams, as documented in README.md.",
+  "proof_scope": "Released desktop media in direct and room calls, plus a delayed camera answer on loopback and an interrupted signaling session in the server hub."
+}
