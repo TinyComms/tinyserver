@@ -27,3 +27,5 @@ check_case() {
 check_case switching_from_share_to_an_unready_camera_releases_the_share -p sfu --test multi_video
 check_case live::hub::tests::the_sharer_regains_only_the_latest_viewers_for_the_current_share -p api --lib
 check_case a_direct_sharer_recovers_the_current_viewer_list_after_a_socket_gap -p api --test media
+check_case back_to_back_calls_can_toggle_both_tracks_and_leave -p api --test media
+check_case rapid_offers_get_slow_down -p api --test media

@@ -13,7 +13,7 @@ driver with `TINYCLIENT_TEST_MEDIAD` pointing to the matching executable from
 in the pull request under the [paired-client rule](../../../docs/quality-gate.md).
 The probe still requires every original motion, stream and stop check.
 
-The released driver stops the old publisher before switching. Three server checks cover
+The released driver stops the old publisher before switching. The server checks cover
 the transition conditions it cannot force.
 
 - A loopback client leaves the screen running and delays accepting the camera answer.
@@ -25,6 +25,9 @@ the transition conditions it cannot force.
 - In a direct call over actual WebSockets, the presenting device reconnects once with
   its peer still watching and again after the peer pauses video. Both snapshots must
   name the same direct call and show the current viewers.
+- A caller starts and stops both video tracks in two consecutive calls on one socket.
+  The earlier server could refuse the hangup or next join with `slow_down`. A burst of
+  malformed offers must still hit the offer limit while leaving remains available.
 
 With the regression cases applied to the previous server, the old share remains in
 the slot and the reconnected socket gets no viewer snapshot. The driver fails on

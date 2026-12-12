@@ -636,7 +636,7 @@ async fn rapid_offers_get_slow_down() {
         let cast = cast(&db).await;
         let ws = socket(&cast, &cast.owner).await;
         let mut a = dial(ws, &cast.owner.0, &cast.lobby, b'A').await;
-        // The join took one of five; four offers pass the rate and fail as SDP.
+        // Joining doesn't spend an offer. Malformed offers still spend the full burst.
         let mut codes = Vec::new();
         for n in 0..6 {
             let offer = json!({"type": "call.offer", "ref": n, "sdp": "v=0"});
@@ -650,10 +650,31 @@ async fn rapid_offers_get_slow_down() {
                 "bad_sdp",
                 "bad_sdp",
                 "bad_sdp",
-                "slow_down",
+                "bad_sdp",
                 "slow_down"
             ]
         );
+        let leave = answer(&mut a.ws, json!({"type": "call.leave", "ref": "l"})).await;
+        assert_eq!(leave["type"], "ok", "an offer limit must not block hangup");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn back_to_back_calls_can_toggle_both_tracks_and_leave() {
+    run(|db| async move {
+        let cast = cast(&db).await;
+        let mut ws = socket(&cast, &cast.owner).await;
+        for room in [&cast.lobby, &cast.other] {
+            let mut caller = dial(ws, &cast.owner.0, room, b'A').await;
+            camera(&mut caller, true).await;
+            assert_eq!(share(&mut caller, true).await["type"], "call.answer");
+            assert_eq!(share(&mut caller, false).await["type"], "call.answer");
+            camera(&mut caller, false).await;
+            ws = caller.ws;
+            let leave = answer(&mut ws, json!({"type": "call.leave", "ref": "l"})).await;
+            assert_eq!(leave, json!({"type": "ok", "ref": "l"}));
+        }
     })
     .await;
 }
