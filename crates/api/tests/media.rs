@@ -1226,6 +1226,36 @@ async fn a_direct_call_carries_voice_one_picture_and_ends_for_both() {
     .await;
 }
 
+#[tokio::test]
+async fn a_direct_sharer_recovers_the_current_viewer_list_after_a_socket_gap() {
+    run(|db| async move {
+        let (server, direct_id, ring_id, token, mut a, mut b) = accepted_pair(&db).await;
+        let viewers =
+            |frame: &Value| (frame["type"] == "call.share_viewers").then(|| frame.clone());
+        assert_eq!(share(&mut a, true).await["type"], "call.answer");
+        sees_share(&mut b, &a.user_id, b'A').await;
+        let live = until(&mut a.ws, viewers).await;
+        assert_eq!(live["direct_id"], direct_id);
+        assert_eq!(live["room_id"], format!("d:{ring_id}"));
+        assert_eq!(live["user_ids"], json!([b.user_id]));
+
+        // Neither peer renegotiates or rejoins. No fresh SFU event will repair a missed list.
+        drop(a.ws);
+        let (mut socket, _) = connect(&server, &token, None).await;
+        assert_eq!(until(&mut socket, viewers).await, live);
+        drop(socket);
+        let off = json!({"type": "call.quality", "video": "off", "ref": "pause"});
+        assert_eq!(answer(&mut b.ws, off).await["type"], "ok");
+        video_slot(&mut b.ws, &b.call_id, None).await;
+        goes_quiet(&b).await;
+        let (mut socket, _) = connect(&server, &token, None).await;
+        let restored = until(&mut socket, viewers).await;
+        assert_eq!(restored["direct_id"], direct_id);
+        assert_eq!(restored["user_ids"], json!([]));
+    })
+    .await;
+}
+
 /// Dropping the live socket and coming back on the same session keeps the media.
 #[tokio::test]
 async fn a_direct_blip_keeps_the_media_and_is_not_a_voice_channel() {

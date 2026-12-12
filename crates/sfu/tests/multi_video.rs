@@ -179,6 +179,60 @@ async fn viewer_receives_share_and_four_camera_tiles_and_routes_tile_pli() {
 }
 
 #[tokio::test]
+async fn switching_from_share_to_an_unready_camera_releases_the_share() {
+    let mut sfu = start(config());
+    let publisher = join(&mut sfu, "r", "a", b'A').await;
+    let (viewer, mids) = join_multi(&mut sfu, "r", "v", b'V', 2).await;
+    let watch = |kind| vec![sub_source(&mids[0], "a", kind, Quality::Low)];
+    assert_eq!(sfu.share(&publisher, true).await, Ok(true));
+    sfu.media
+        .watch(&viewer.call_id, watch(VideoKind::Share))
+        .await
+        .expect("watch screen");
+    sfu.video_is(&viewer.call_id, "a", VideoKind::Share).await;
+    sees_all(&viewer, &[(&mids[0], b'A', b's')]).await;
+
+    // The SFU knows the camera is on, but the publisher keeps sending only the share
+    // until we deliver the answer. The old subscription must end even without a keyframe.
+    let offer = publisher.running.camera(true).expect("camera offer");
+    let answer = sfu
+        .media
+        .offer(&publisher.call_id, &offer)
+        .await
+        .expect("camera answer");
+    assert!(answer.share && answer.camera);
+    sfu.media
+        .watch(&viewer.call_id, watch(VideoKind::Camera))
+        .await
+        .expect("switch to camera");
+    sfu.wait_for(|event| match event {
+        sfu::Event::ShareViewers {
+            sharer_call_id,
+            user_ids,
+            ..
+        } if sharer_call_id == &publisher.call_id && user_ids.is_empty() => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        sfu.video[&viewer.call_id], None,
+        "stale screen still in slot 0"
+    );
+    assert!(sfu.videos[&viewer.call_id].is_empty());
+
+    publisher.running.accept(&answer.sdp).expect("start camera");
+    sfu.video_is(&viewer.call_id, "a", VideoKind::Camera).await;
+    let frames = sees_all(&viewer, &[(&mids[0], b'A', b'l')]).await;
+    assert!(
+        frames[&mids[0]]
+            .iter()
+            .find(|f| f.layer != b's')
+            .expect("camera frame")
+            .keyframe
+    );
+}
+
+#[tokio::test]
 async fn congestion_drops_tiles_last_first_and_keeps_slot_zero_last() {
     let mut sfu = start(config());
     let a = join(&mut sfu, "r", "a", b'A').await;

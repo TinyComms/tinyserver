@@ -374,8 +374,7 @@ impl Hub {
     }
 
     /// Moves `session`'s seat to socket `conn` if no socket holds it, or only `from`, which is
-    /// told it was replaced. The latest `call.slots` and what was held, to send. The seat keeps
-    /// the frames until `delivered`.
+    /// told it was replaced. Replay slots, held encryption frames and the current viewers.
     pub fn regain(
         &self,
         user_id: &str,
@@ -1982,7 +1981,8 @@ impl Hub {
                 sharer_call_id,
                 user_ids,
             } => {
-                let Some(sharer_user_id) = people.calls.holder(&sharer_call_id) else {
+                let Some(sharer_user_id) = people.calls.holder(&sharer_call_id).map(str::to_owned)
+                else {
                     return;
                 };
                 let (direct_id, group_id, group_call_id) = match super::call::room_kind(&room_id) {
@@ -2009,7 +2009,8 @@ impl Hub {
                     }
                     .text(),
                 );
-                people.to_seat(sharer_user_id, frame);
+                people.to_seat(&sharer_user_id, frame.clone());
+                people.calls.remember_viewers(&sharer_user_id, frame);
             }
             sfu::Event::Left { call_id, lost } => {
                 people.slots.remove(&call_id);
@@ -2582,6 +2583,82 @@ mod tests {
             "removing either party ends the accepted call"
         );
         assert!(lock(&hub.people).rings.ready("caller").is_none());
+        hub.close();
+    }
+
+    #[tokio::test]
+    async fn the_sharer_regains_only_the_latest_viewers_for_the_current_share() {
+        let (hub, _watcher) = presence_hub(Limits::default().presence_grace);
+        let mut first = hub.join("alice", false, HashSet::new());
+        let members = vec!["alice".into(), "bob".into(), "carol".into()];
+        hub.start_group_call("friends", "alice", members, &[], None)
+            .expect("start group");
+        let room = hub.group_join_key("friends").expect("group media room");
+        let session = [1; 32];
+        let answer = sfu::Answer {
+            call_id: "a-media".into(),
+            sdp: String::new(),
+            camera: true,
+            share: true,
+        };
+        hub.call_join(
+            "alice",
+            &room,
+            first.conn,
+            Some(&answer),
+            12,
+            Access::default(),
+            false,
+            session,
+        )
+        .expect("seat sharer");
+        let viewers = |ids: &[&str]| {
+            hub.hear(sfu::Event::ShareViewers {
+                room_id: room.clone(),
+                sharer_call_id: answer.call_id.clone(),
+                user_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            })
+        };
+        viewers(&["bob"]);
+        let live = std::iter::from_fn(|| first.direct.try_recv().ok())
+            .map(|frame| serde_json::from_str::<Value>(&frame).expect("json"))
+            .find(|frame| frame["type"] == "call.share_viewers")
+            .expect("live viewers");
+        assert_eq!(live["user_ids"], json!(["bob"]));
+        lock(&hub.people).calls.orphan("alice", first.conn);
+        viewers(&["bob", "carol"]);
+        viewers(&["carol"]);
+        let second = hub.join("alice", false, HashSet::new());
+        assert!(hub.regain("alice", [2; 32], second.conn, None).is_empty());
+        let restored = hub.regain("alice", session, second.conn, None);
+        assert_eq!(
+            restored.len(),
+            1,
+            "one snapshot, never a history of viewers"
+        );
+        let frame: Value = serde_json::from_str(&restored[0]).expect("json");
+        assert_eq!(frame["type"], "call.share_viewers");
+        assert_eq!(frame["group_id"], "friends");
+        assert_eq!(frame["call_id"], room.strip_prefix("g:").expect("group id"));
+        assert_eq!(frame["user_ids"], json!(["carol"]));
+        hub.delivered("alice", second.conn);
+        lock(&hub.people).calls.orphan("alice", second.conn);
+        viewers(&[]);
+        let empty = hub.regain("alice", session, first.conn, None);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&empty[0]).expect("json")["user_ids"],
+            json!([])
+        );
+
+        viewers(&["bob"]);
+        assert!(hub.end_share(&room, "alice"));
+        hub.call_media("alice", &answer);
+        lock(&hub.people).calls.orphan("alice", first.conn);
+        assert!(
+            hub.regain("alice", session, second.conn, None).is_empty(),
+            "previous share leaked"
+        );
         hub.close();
     }
 
