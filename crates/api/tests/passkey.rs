@@ -65,7 +65,36 @@ async fn sign_in(
     credential_id: &str,
     subject: &str,
 ) -> (StatusCode, Value) {
-    let (state, _) = start(app, None).await;
+    sign_in_carrying(app, device, credential_id, subject, None).await
+}
+
+/// [`sign_in`] for an account that exists, under a pending sign-in that may carry an invite.
+async fn sign_in_under(
+    app: &Router,
+    device: &mut Device,
+    account: &Account,
+    invite: Option<&String>,
+) -> (StatusCode, Value) {
+    let invite = invite.map(String::as_str);
+    sign_in_carrying(
+        app,
+        device,
+        &account.credential_id,
+        &account.subject,
+        invite,
+    )
+    .await
+}
+
+/// [`sign_in`] with the invite its pending sign-in was started with, if any.
+async fn sign_in_carrying(
+    app: &Router,
+    device: &mut Device,
+    credential_id: &str,
+    subject: &str,
+    invite: Option<&str>,
+) -> (StatusCode, Value) {
+    let (state, _) = start(app, invite).await;
     let (status, begun) = Call::new(Method::POST, "/v1/auth/passkey/login/begin")
         .json(json!({"state": state}))
         .send(app)
@@ -335,6 +364,143 @@ async fn no_invite_means_no_new_account() {
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"], "no_invite");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_only_suspension_lets_a_member_sign_in_but_nobody_sign_up() {
+    run(|db| async move {
+        // The operator's suspension is read again on every request, so a test sees it at once.
+        std::env::set_var("TINYSERVER_OPERATOR_REFRESH_MS", "0");
+        let owner = first_owner(&db).await;
+        let app = passkey_app(&db);
+        let first = invite(&db, &owner).await;
+        let mut device = Device::new();
+        let account = sign_up(&app, &db, &mut device, &first, "Ada").await;
+        let users = count(&db, "SELECT count(*) FROM users").await;
+        let members = count(&db, "SELECT count(*) FROM memberships").await;
+        let ceremonies = count(&db, "SELECT count(*) FROM passkey_ceremonies").await;
+
+        db::set_operator_mode(&db.owner, db::Mode::ReadOnly, Some("held"))
+            .await
+            .expect("suspend");
+        let invite = invite(&db, &owner).await;
+        // The sign-in still starts and its page opens. Making the account is a write.
+        let (state, path) = start(&app, Some(&invite)).await;
+        assert_eq!(path, "/v1/auth/passkey");
+        let (status, body) = Call::new(Method::POST, "/v1/auth/passkey/signup/begin")
+            .json(json!({"state": state, "display_name": "Bea"}))
+            .send(&app)
+            .await;
+        assert_eq!(
+            (
+                status,
+                body["error"].as_str(),
+                body["mode"].as_str(),
+                body["notice"].as_str()
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("read_only"),
+                Some("read_only"),
+                Some("held")
+            ),
+            "{body}"
+        );
+        let (status, body) = Call::new(Method::POST, "/v1/auth/passkey/signup/finish")
+            .json(json!({"state": state, "cid": "none", "credential": {}}))
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"], "read_only", "{body}");
+        // Nothing was written behind the refusal, and the invite was not spent.
+        assert_eq!(count(&db, "SELECT count(*) FROM users").await, users);
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM memberships").await,
+            members
+        );
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM passkey_ceremonies").await,
+            ceremonies
+        );
+        assert!(
+            db::invite_usable(&db.runtime, &sha(&invite))
+                .await
+                .expect("invite"),
+            "the invite was spent"
+        );
+
+        // A member still signs in with their passkey.
+        let (token, user_id) = signed_in(&app, &mut device, &account).await;
+        assert_eq!(user_id, account.user_id);
+        let (status, mine) = Call::new(Method::GET, "/v1/me/passkeys")
+            .token(&token)
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{mine}");
+        assert_eq!(mine["passkeys"].as_array().map(Vec::len), Some(1));
+
+        // Resumed: the same invite makes an account.
+        db::set_operator_mode(&db.owner, db::Mode::Normal, None)
+            .await
+            .expect("resume");
+        let mut later = Device::new();
+        let bea = sign_up(&app, &db, &mut later, &invite, "Bea").await;
+        assert_ne!(bea.user_id, account.user_id);
+        assert_eq!(count(&db, "SELECT count(*) FROM users").await, users + 1);
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM memberships").await,
+            members + 1
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_only_suspension_signs_no_kicked_person_in_with_an_invite() {
+    run(|db| async move {
+        std::env::set_var("TINYSERVER_OPERATOR_REFRESH_MS", "0");
+        let owner = first_owner(&db).await;
+        let app = passkey_app(&db);
+        let mut device = Device::new();
+        let account = sign_up(&app, &db, &mut device, &invite(&db, &owner).await, "Ada").await;
+        // Kicked: the passkey stays with the account, and the membership is gone.
+        db::remove_member(&db.runtime, &owner, &account.user_id, None)
+            .await
+            .expect("kick");
+        let members = count(&db, "SELECT count(*) FROM memberships").await;
+        assert_eq!(members, 1);
+
+        db::set_operator_mode(&db.owner, db::Mode::ReadOnly, Some("held"))
+            .await
+            .expect("suspend");
+        let invite = invite(&db, &owner).await;
+        let (status, body) = sign_in_under(&app, &mut device, &account, Some(&invite)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(redirect_error(&body), "not_member", "{body}");
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM memberships").await,
+            members
+        );
+        assert!(
+            db::invite_usable(&db.runtime, &sha(&invite))
+                .await
+                .expect("invite"),
+            "the invite was spent"
+        );
+
+        // Resumed: the same sign-in lets them back in.
+        db::set_operator_mode(&db.owner, db::Mode::Normal, None)
+            .await
+            .expect("resume");
+        let (status, body) = sign_in_under(&app, &mut device, &account, Some(&invite)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        redeem(&app, body["redirect"].as_str().expect("redirect")).await;
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM memberships").await,
+            members + 1
+        );
     })
     .await;
 }

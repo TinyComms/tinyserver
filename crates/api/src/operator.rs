@@ -205,6 +205,42 @@ mod tests {
     }
 
     #[test]
+    fn read_only_signs_people_in_but_lets_nobody_join() {
+        // Sign-up with an invite, and the sign-up link a provider makes for one, are writes.
+        for path in [
+            "/v1/auth/passkey/signup/begin",
+            "/v1/auth/passkey/signup/finish",
+            "/v1/auth/join",
+        ] {
+            assert!(!read_only_allows(&Method::POST, path), "{path}");
+        }
+        // Every other sign-in route stays open, and an unknown one under `/v1/auth/` does not.
+        for path in [
+            "/v1/auth/start",
+            "/v1/auth/token",
+            "/v1/auth/backchannel-logout",
+            "/v1/auth/device-handoff",
+            "/v1/auth/device-handoff/redeem",
+            "/v1/auth/passkey/login/begin",
+            "/v1/auth/passkey/login/finish",
+            "/v1/auth/passkey/recover/begin",
+            "/v1/auth/passkey/recover/finish",
+            "/v1/auth/passkey/claim/peek",
+            "/v1/auth/passkey/claim/begin",
+            "/v1/auth/passkey/claim/finish",
+            "/v1/auth/passkey/upgrade/begin",
+            "/v1/auth/passkey/upgrade/finish",
+            "/v1/auth/passkey/upgrade/continue",
+            "/v1/auth/passkey/continue",
+        ] {
+            assert!(read_only_allows(&Method::POST, path), "{path}");
+        }
+        assert!(!read_only_allows(&Method::POST, "/v1/auth/made-up-later"));
+        // The provider's callback is a read the gate lets through: it makes no member by itself.
+        assert!(read_only_allows(&Method::GET, "/v1/auth/callback"));
+    }
+
+    #[test]
     fn read_only_live_frames() {
         assert!(read_only_frame_allowed("ping"));
         assert!(read_only_frame_allowed("call.leave"));

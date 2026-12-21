@@ -4601,6 +4601,150 @@ async fn a_suspended_community_takes_no_encrypted_post_upload_or_commit() {
     .await;
 }
 
+/// What the server has signed for a conversation and stored: the proposals on its pending rows,
+/// and the rows of its handshake log. A read while the community is suspended leaves both as
+/// they were.
+async fn signed_and_logged(db: &TestDb, conv: &str) -> (i64, i64) {
+    let proposals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM e2ee_pending
+         WHERE conversation_id = $1::uuid AND proposal IS NOT NULL",
+    )
+    .bind(conv)
+    .fetch_one(&db.owner)
+    .await
+    .expect("signed proposals");
+    let logged: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM e2ee_handshake WHERE conversation_id = $1::uuid")
+            .bind(conv)
+            .fetch_one(&db.owner)
+            .await
+            .expect("handshake rows");
+    (proposals, logged)
+}
+
+/// Whether each pending proposal of a group info is signed, in any order.
+fn issued(group: &Value) -> Vec<bool> {
+    let mut issued: Vec<bool> = group["pending"]
+        .as_array()
+        .expect("pending")
+        .iter()
+        .map(|item| item["issued"] == true)
+        .collect();
+    issued.sort_unstable();
+    issued
+}
+
+/// A pair at epoch 1 with a message in it, and one more device whose Add the first read signs.
+async fn one_waiting_to_be_signed(db: TestDb, name: &str) -> (World, Pair) {
+    let w = world(db).await;
+    let mut p = pair(&w, name).await;
+    let (status, body) = say(&w.app, &mut p.owner, &p.conv, "before", json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (first, first_token) = w.member(&format!("{name}-first")).await;
+    let _first = ready(&w.app, &first.user_id, &first_token).await;
+    (w, p)
+}
+
+#[tokio::test]
+async fn a_read_only_suspension_signs_no_proposal_when_a_member_reads_the_conversation() {
+    run(|db| async move {
+        let (w, mut p) = one_waiting_to_be_signed(db, "ro-conv").await;
+
+        // No suspension: the read signs the Add that is due.
+        let before = signed_and_logged(&w.db, &p.conv).await;
+        let (status, group) = info(&w.app, &p.owner.token, &p.conv).await;
+        assert_eq!(status, StatusCode::OK, "{group}");
+        assert_eq!(issued(&group), [true], "{group}");
+        assert_eq!(
+            signed_and_logged(&w.db, &p.conv).await,
+            (before.0 + 1, before.1 + 1)
+        );
+
+        // Another device is due when the community is suspended: the read serves what is
+        // stored and signs nothing, and the person still reads.
+        let (second, second_token) = w.member("ro-second").await;
+        let _second = ready(&w.app, &second.user_id, &second_token).await;
+        db::set_operator_mode(&w.db.owner, db::Mode::ReadOnly, Some("held"))
+            .await
+            .expect("suspend");
+        let before = signed_and_logged(&w.db, &p.conv).await;
+        let (status, group) = info(&w.app, &p.owner.token, &p.conv).await;
+        assert_eq!(status, StatusCode::OK, "{group}");
+        assert_eq!(group["epoch"], 1, "{group}");
+        assert_eq!(issued(&group), [false, true], "{group}");
+        assert_eq!(
+            signed_and_logged(&w.db, &p.conv).await,
+            before,
+            "the read signed a proposal"
+        );
+        assert_eq!(read(&w.app, &mut p.owner, &p.conv).await, ["before"]);
+
+        // Resumed: the next read signs what waited.
+        db::set_operator_mode(&w.db.owner, db::Mode::Normal, None)
+            .await
+            .expect("resume");
+        let (status, group) = info(&w.app, &p.owner.token, &p.conv).await;
+        assert_eq!(status, StatusCode::OK, "{group}");
+        assert_eq!(issued(&group), [true, true], "{group}");
+        assert_eq!(
+            signed_and_logged(&w.db, &p.conv).await,
+            (before.0 + 1, before.1 + 1)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_only_suspension_signs_no_proposal_when_a_member_reads_the_handshake_log() {
+    run(|db| async move {
+        let (w, p) = one_waiting_to_be_signed(db, "ro-log").await;
+        let log = format!(
+            "/v1/e2ee/conversations/{}/handshake?after=0&device_id={}",
+            p.conv,
+            p.owner.id()
+        );
+
+        // No suspension: the read signs the Add that is due.
+        let before = signed_and_logged(&w.db, &p.conv).await;
+        let (status, rows) = call(&w.app, Method::GET, &log, &p.owner.token, None).await;
+        assert_eq!(status, StatusCode::OK, "{rows}");
+        assert!(!rows.as_array().expect("rows").is_empty(), "{rows}");
+        assert_eq!(
+            signed_and_logged(&w.db, &p.conv).await,
+            (before.0 + 1, before.1 + 1)
+        );
+
+        // Another device is due when the community is suspended: the read serves the stored
+        // log and signs nothing.
+        let (second, second_token) = w.member("ro-late").await;
+        let _second = ready(&w.app, &second.user_id, &second_token).await;
+        db::set_operator_mode(&w.db.owner, db::Mode::ReadOnly, Some("held"))
+            .await
+            .expect("suspend");
+        let before = signed_and_logged(&w.db, &p.conv).await;
+        let (status, rows) = call(&w.app, Method::GET, &log, &p.owner.token, None).await;
+        assert_eq!(status, StatusCode::OK, "{rows}");
+        assert!(!rows.as_array().expect("rows").is_empty(), "{rows}");
+        assert_eq!(
+            signed_and_logged(&w.db, &p.conv).await,
+            before,
+            "the read signed a proposal"
+        );
+
+        // Resumed: the next read signs what waited.
+        db::set_operator_mode(&w.db.owner, db::Mode::Normal, None)
+            .await
+            .expect("resume");
+        let (status, rows) = call(&w.app, Method::GET, &log, &p.owner.token, None).await;
+        assert_eq!(status, StatusCode::OK, "{rows}");
+        assert_eq!(
+            signed_and_logged(&w.db, &p.conv).await,
+            (before.0 + 1, before.1 + 1)
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn proposals_wait_out_the_commit_batch_then_issue() {
     run(|db| async move {
