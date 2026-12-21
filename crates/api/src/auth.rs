@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::oidc::{Provider, SignIn};
+use crate::operator::Operator;
 
 pub fn routes(sign_in: SignIn) -> Router<PgPool> {
     Router::new()
@@ -418,6 +419,7 @@ async fn invite_unusable(pool: &PgPool, state: &str) -> Response {
 async fn callback(
     State(pool): State<PgPool>,
     Extension(sign_in): Extension<SignIn>,
+    Extension(operator): Extension<Operator>,
     query: Result<Query<CallbackQuery>, QueryRejection>,
 ) -> Response {
     let Ok(Query(query)) = query else {
@@ -494,14 +496,14 @@ async fn callback(
         Ok(mode) => mode,
         Err(_) => return back(Outcome::Error("failed")),
     };
-    let signed_in = match db::sign_in(
-        &pool,
-        &verified.profile,
-        pending.invite_hash.as_deref(),
-        verified.groups,
-    )
-    .await
-    {
+    // A suspended community signs members in and makes none: the invite and what the groups
+    // allow are left out, so someone who is not a member is turned away and nothing is written.
+    let (invite, groups) = if operator.writes_allowed().await {
+        (pending.invite_hash.as_deref(), verified.groups)
+    } else {
+        (None, db::Groups::default())
+    };
+    let signed_in = match db::sign_in(&pool, &verified.profile, invite, groups).await {
         Ok(signed_in) => signed_in,
         Err(AuthError::NotMember) => {
             tracing::info!(

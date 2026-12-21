@@ -78,7 +78,7 @@ owner's password and so runs only in a one-off copy of the init container.
 
 | Hook | What it does | What it does not do |
 | --- | --- | --- |
-| `suspend --read-only` | Members can sign in, read, download, report abuse, sign out and delete their accounts. Nothing else is written. Every refusal carries the notice. | End calls already running; they go on until they end. |
+| `suspend --read-only` | Members can sign in, read, download, report abuse, sign out and delete their accounts. Nothing else is written: nobody joins, with an invite or a provider's group, and reading an encrypted conversation signs no proposal. Every refusal carries the notice. | End calls already running; they go on until they end. |
 | `suspend --offline` | Only `/health` and `/v1/status` answer, with the notice. Live sockets close with `4010 suspended` within a minute. | Stop the containers. To stop them, `compose stop`; then there is no notice. |
 | `resume` | Back to normal; the notice is cleared. | Lift a legal hold. |
 | `hold`, `release` | A legal hold: resolved reports stop expiring, and `delete` and `restore` refuse. The reason goes to `operator_events`, which the serving process cannot read; members never see it. A report an owner holds inside the community counts too. | Stop a member deleting their own account. A hold keeps reports and the community; it is not a preservation of every member's data. |

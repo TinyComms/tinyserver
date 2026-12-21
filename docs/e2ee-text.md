@@ -303,7 +303,7 @@ Server (`crates/api/tests/e2ee_text.rs` and unit tests under `e2ee_text/`):
 - with `e2ee_audience_groups`, two channels with the same viewers share a group and a post into the second must name it; a channel with a different audience does not share (`channels_with_the_same_viewers_share_one_group_when_asked`)
 - a declared context that does not name the group and the conversation is `400 bad_e2ee`; a matching one is echoed; omitting it still creates the group (`a_declared_context_must_name_the_group_and_the_conversation`)
 - the community root: set only by a manager with a signature by the key it names, the same for every member, a new root only with `replace` and announced to everyone
-- suspension: in read-only and offline mode no encrypted post, sealed upload, key package or commit is taken
+- suspension: in read-only and offline mode no encrypted post, sealed upload, key package or commit is taken (`a_suspended_community_takes_no_encrypted_post_upload_or_commit`); under read-only, reading the conversation or its handshake log signs no proposal: the read serves what is stored, and what is due is signed by the first read after a resume (`a_read_only_suspension_signs_no_proposal_when_a_member_reads_the_conversation`, `a_read_only_suspension_signs_no_proposal_when_a_member_reads_the_handshake_log`)
 - migration: an old client and old request shapes against the new server, as in section 9 (`old_requests_and_old_clients_keep_working`); a new client against an old server is the client's test
 
 Device linking (`crates/api/tests/e2ee_link.rs`, unit tests in `e2ee_link.rs` and `log_policy.rs`):
