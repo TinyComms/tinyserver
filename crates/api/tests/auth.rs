@@ -161,6 +161,36 @@ async fn me(app: &Router, token: &str) -> (StatusCode, Value) {
         .await
 }
 
+/// What `POST /v1/auth/backchannel-logout` answers a token it will not act on.
+const LOGOUT_REFUSED: &str = r#"{"error":"invalid_request"}"#;
+
+/// Posts a logout token the way a provider does. The status and the body.
+async fn post_logout(app: &Router, token: &str) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/auth/backchannel-logout")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("logout_token={token}")))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status();
+    let cache = response.headers().get(header::CACHE_CONTROL).cloned();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    assert_eq!(
+        cache.as_ref().map(|value| value.as_bytes()),
+        Some(&b"no-store"[..])
+    );
+    (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
+}
+
 #[tokio::test]
 async fn the_config_names_the_providers() {
     run(|db| async move {
@@ -884,28 +914,7 @@ async fn back_channel_logout_ends_the_sessions_the_provider_names() {
         let second_token = second["token"].as_str().expect("token").to_string();
         let owner_token = common::session(&db, &owner.user_id).await;
 
-        let logout = |token: String| {
-            let app = app.clone();
-            async move {
-                let body = format!("logout_token={token}");
-                let response = app
-                    .oneshot(
-                        Request::post("/v1/auth/backchannel-logout")
-                            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                            .body(Body::from(body))
-                            .expect("request"),
-                    )
-                    .await
-                    .expect("response");
-                let status = response.status();
-                let cache = response.headers().get(header::CACHE_CONTROL).cloned();
-                let bytes = response.into_body().collect().await.expect("body").to_bytes();
-                assert_eq!(cache.as_ref().map(|value| value.as_bytes()), Some(&b"no-store"[..]));
-                (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
-            }
-        };
-
-        let refused = r#"{"error":"invalid_request"}"#.to_string();
+        let refused = LOGOUT_REFUSED.to_string();
         let bad_tokens = [
             ("no event", provider.logout_token(json!({"sid": "sid-1", "events": null}))),
             ("wrong event", provider.logout_token(json!({"sid": "sid-1", "events": {"x": {}}}))),
@@ -951,23 +960,24 @@ async fn back_channel_logout_ends_the_sessions_the_provider_names() {
             ("not a JWT", "garbage".to_string()),
         ];
         for (what, token) in bad_tokens {
-            let (status, body) = logout(token).await;
+            let (status, body) = post_logout(&app, &token).await;
             assert_eq!((status, body), (StatusCode::BAD_REQUEST, refused.clone()), "{what}");
         }
         assert_eq!(me(&app, &first_token).await.0, StatusCode::OK);
 
-        let (status, body) = logout(provider.logout_token(json!({"sid": "sid-1"}))).await;
+        let (status, body) = post_logout(&app, &provider.logout_token(json!({"sid": "sid-1"}))).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
         assert_eq!(me(&app, &first_token).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(me(&app, &second_token).await.0, StatusCode::OK, "another provider session");
 
-        let (status, _) = logout(provider.logout_token(json!({"sub": "moss"}))).await;
+        let (status, _) = post_logout(&app, &provider.logout_token(json!({"sub": "moss"}))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(me(&app, &second_token).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(me(&app, &owner_token).await.0, StatusCode::OK, "sessions from elsewhere stay");
 
         // Someone the server never saw: nothing to end, still 200.
-        let (status, _) = logout(provider.logout_token(json!({"sub": "nobody", "sid": "s"}))).await;
+        let (status, _) =
+            post_logout(&app, &provider.logout_token(json!({"sub": "nobody", "sid": "s"}))).await;
         assert_eq!(status, StatusCode::OK);
         let logouts: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM audit_log WHERE action = 'session.logout' AND detail->>'via' = 'backchannel'",
@@ -976,6 +986,157 @@ async fn back_channel_logout_ends_the_sessions_the_provider_names() {
         .await
         .expect("audit");
         assert_eq!(logouts, 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_back_channel_logout_token_ends_sessions_once() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let provider = Provider::start().await;
+        let app = api::router(db.runtime.clone(), Some(provider.sign_in().await));
+        let invite = invite(&db, &owner, "member").await;
+        let moss = || Person::new("moss").sid("sid-1");
+
+        let first = sign_in(&app, &provider, json!({"invite": invite}), moss()).await;
+        let first_token = first["token"].as_str().expect("token").to_string();
+        // The one request the provider makes for that provider session.
+        let token = provider.logout_token(json!({"sid": "sid-1"}));
+        let (status, body) = post_logout(&app, &token).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
+        assert_eq!(me(&app, &first_token).await.0, StatusCode::UNAUTHORIZED);
+
+        // The person signs in again. Whoever kept that one request posts it once more.
+        let again = sign_in_as(&app, &provider, moss()).await;
+        let again_token = again["token"].as_str().expect("token").to_string();
+        let (status, body) = post_logout(&app, &token).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::BAD_REQUEST, LOGOUT_REFUSED),
+            "a logout token ends sessions once"
+        );
+        assert_eq!(me(&app, &again_token).await.0, StatusCode::OK);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_logout_token_with_another_jti_is_another_logout() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let provider = Provider::start().await;
+        let app = api::router(db.runtime.clone(), Some(provider.sign_in().await));
+        let invite = invite(&db, &owner, "member").await;
+        let moss = || Person::new("moss").sid("sid-1");
+
+        let first = sign_in(&app, &provider, json!({"invite": invite}), moss()).await;
+        let first_token = first["token"].as_str().expect("token").to_string();
+        let (status, _) = post_logout(
+            &app,
+            &provider.logout_token(json!({"sid": "sid-1", "jti": "first"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the provider's first logout");
+        assert_eq!(me(&app, &first_token).await.0, StatusCode::UNAUTHORIZED);
+
+        // The person signs in again and the provider logs them out again: a new token.
+        let again = sign_in_as(&app, &provider, moss()).await;
+        let again_token = again["token"].as_str().expect("token").to_string();
+        let (status, _) = post_logout(
+            &app,
+            &provider.logout_token(json!({"sid": "sid-1", "jti": "second"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "another jti is another logout");
+        assert_eq!(me(&app, &again_token).await.0, StatusCode::UNAUTHORIZED);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_logout_token_is_kept_until_its_iat_leaves_the_window() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let provider = Provider::start().await;
+        let app = api::router(db.runtime.clone(), Some(provider.sign_in().await));
+        let invite = invite(&db, &owner, "member").await;
+        let moss = || Person::new("moss").sid("sid-1");
+        sign_in(&app, &provider, json!({"invite": invite}), moss()).await;
+
+        // An `iat` may be 60 seconds ahead of this server and 10 minutes behind it. One second
+        // past that, the token is refused as ever.
+        let (status, body) = post_logout(
+            &app,
+            &provider.logout_token(json!({
+                "sid": "sid-1", "jti": "too-old", "iat": chrono::Utc::now().timestamp() - 601,
+            })),
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::BAD_REQUEST, LOGOUT_REFUSED)
+        );
+
+        // Ten seconds short of that edge: inside the window.
+        let issued = chrono::Utc::now().timestamp() - 590;
+        let edge = provider.logout_token(json!({"sid": "sid-1", "jti": "edge", "iat": issued}));
+        let second = sign_in_as(&app, &provider, moss()).await;
+        let second_token = second["token"].as_str().expect("token").to_string();
+        let (status, body) = post_logout(&app, &edge).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::OK, ""),
+            "the last ten seconds of the window count"
+        );
+        assert_eq!(me(&app, &second_token).await.0, StatusCode::UNAUTHORIZED);
+
+        let third = sign_in_as(&app, &provider, moss()).await;
+        let third_token = third["token"].as_str().expect("token").to_string();
+        let (status, body) = post_logout(&app, &edge).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::BAD_REQUEST, LOGOUT_REFUSED),
+            "inside its window, a second post is refused"
+        );
+        assert_eq!(
+            me(&app, &third_token).await.0,
+            StatusCode::OK,
+            "and ends nothing"
+        );
+
+        // What is kept lasts the rest of that window, its last second included.
+        let until: i64 = sqlx::query_scalar(
+            "SELECT extract(epoch from expires_at)::bigint FROM auth_logout_tokens",
+        )
+        .fetch_one(&db.owner)
+        .await
+        .expect("kept");
+        assert_eq!(
+            until,
+            issued + 601,
+            "kept through the last second of the window"
+        );
+
+        // Once the window is over it refuses nothing, even before the sweep deletes it: the
+        // same `jti` on a new token goes as it did on the first.
+        sqlx::query("UPDATE auth_logout_tokens SET expires_at = now() - interval '1 second'")
+            .execute(&db.owner)
+            .await
+            .expect("the window is over");
+        let fourth = sign_in_as(&app, &provider, moss()).await;
+        let fourth_token = fourth["token"].as_str().expect("token").to_string();
+        let (status, _) = post_logout(
+            &app,
+            &provider.logout_token(json!({"sid": "sid-1", "jti": "edge"})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "after its window the jti is free again"
+        );
+        assert_eq!(me(&app, &fourth_token).await.0, StatusCode::UNAUTHORIZED);
     })
     .await;
 }
