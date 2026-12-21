@@ -1,0 +1,10 @@
+{
+  "id": "read-only-suspension-writes-nothing",
+  "title": "A read-only suspension signs no MLS proposal when a member reads an encrypted conversation, and lets nobody join with an invite, while members still sign in and read",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": ["server", "isolated-postgres"],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "API integration against a real Postgres with real MLS clients, a software passkey and the fake OIDC provider, not released-client or native GUI certification",
+  "native_client_proof": "no released client has a screen for these calls; the reads answer what a client already handles (pending proposals with issued false and the stored handshake log), a turned-away sign-in is the not_member it already handles, and sign-up gets the 503 read_only every other write already gets during a suspension"
+}
