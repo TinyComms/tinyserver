@@ -1,0 +1,10 @@
+{
+  "id": "backchannel-logout-once",
+  "title": "A back-channel logout token ends sessions once: a repeat inside its window is refused",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": ["server", "isolated-postgres"],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "API integration against a real Postgres, not released-client or native GUI certification",
+  "native_client_proof": "no client makes this call; an identity provider posts the logout token"
+}
