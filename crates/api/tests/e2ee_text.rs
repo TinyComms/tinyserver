@@ -4677,7 +4677,10 @@ async fn a_read_only_suspension_signs_no_proposal_when_a_member_reads_the_conver
             before,
             "the read signed a proposal"
         );
-        assert_eq!(read(&w.app, &mut p.owner, &p.conv).await, ["before"]);
+        // The other member reads what was said, for the first time. It is the reader as it is
+        // everywhere in this file: a device spends a message's secret when it encrypts or
+        // decrypts, so a sender never reads its own message and nobody reads one twice.
+        assert_eq!(read(&w.app, &mut p.other, &p.conv).await, ["before"]);
 
         // Resumed: the next read signs what waited.
         db::set_operator_mode(&w.db.owner, db::Mode::Normal, None)
