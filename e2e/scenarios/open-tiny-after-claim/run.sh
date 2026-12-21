@@ -20,4 +20,4 @@ if grep -Eq '(^|[[:space:]])skipped:' "$log"; then
     echo 'FAIL: an integration fixture skipped' >&2
     exit 1
 fi
-printf '%s\n' 'PASS: the claim page done state has Open Tiny (tinyclient://signin#<public origin>) and Get Tiny.'
+printf '%s\n' 'PASS: the claim page done state and / have Open Tiny (tinyclient://signin#<public origin>), the server address and Get Tiny.'
