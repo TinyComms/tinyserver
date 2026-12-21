@@ -160,6 +160,11 @@ if [ ! -f "\$env_file" ]; then
         grep -q '^TINYSERVER_LAN_IP=' "\$env_file" || printf 'TINYSERVER_LAN_IP=%s\n' '$lan_ip' >> "\$env_file"
     fi
 fi
+# Docker Compose 2.40+ eagerly checks nested :? fallbacks even when AUTH_PUBLIC_URL is set.
+if ! grep -q '^TINYAUTH_PUBLIC_URL=' "\$env_file"; then
+    auth_val=\$(sed -n 's/^AUTH_PUBLIC_URL=//p' "\$env_file" | head -1)
+    printf 'TINYAUTH_PUBLIC_URL=%s\n' "\${auth_val:-https://unused.invalid}" >> "\$env_file"
+fi
 
 sh '$dir/src/deploy/tenant/tenant.sh' compose '$tenant' up -d --no-build --remove-orphans
 sh '$dir/src/deploy/tenant/tenant.sh' compose '$tenant' ps
