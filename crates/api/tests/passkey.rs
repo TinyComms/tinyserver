@@ -882,6 +882,20 @@ async fn a_claim_link_puts_a_passkey_on_an_existing_account_and_changes_nothing_
             done.contains("<a id=\"get-tiny\" href=\"https://tinyclient.io/\">Get Tiny</a>"),
             "{done}"
         );
+        // When the app does not open, the address to add by hand is right there.
+        assert!(done.contains("id=\"server-address\""), "{done}");
+
+        // The server's own address in a browser says what it is, instead of a 404, and names no
+        // community.
+        let (status, headers, home) = page(&app, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get(header::CONTENT_SECURITY_POLICY).is_some());
+        assert!(home.contains("This is a Tiny server."), "{home}");
+        assert!(
+            home.contains(&format!("href=\"tinyclient://signin#{ORIGIN}\">Open Tiny</a>")),
+            "{home}"
+        );
+        assert!(home.contains("id=\"server-address\""), "{home}");
 
         let (status, who) = Call::new(Method::POST, "/v1/auth/passkey/claim/peek")
             .json(json!({"token": token}))

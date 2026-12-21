@@ -121,6 +121,7 @@ pub(crate) fn page_url(public_url: &str, state: &str) -> String {
 pub(crate) fn routes() -> Router<PgPool> {
     let flow = Router::new()
         .route("/v1/auth/passkey", get(signin_page))
+        .route("/", get(home_page))
         .route("/v1/auth/passkey/claim", get(claim_page))
         .route("/v1/auth/passkey/login/begin", post(login_begin))
         .route("/v1/auth/passkey/login/finish", post(login_finish))
@@ -1624,8 +1625,46 @@ pub fn app_signin_link(public_url: &str) -> String {
     format!("tinyclient://signin#{origin}")
 }
 
+/// The address a person types into Tiny: the host, with the port only when it is not the usual
+/// one, and the scheme only when it is not https (the app does the same).
+pub fn shown_address(public_url: &str) -> String {
+    match Url::parse(public_url) {
+        Ok(url) if url.scheme() == "https" => match (url.host_str(), url.port()) {
+            (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), None) => host.to_string(),
+            _ => public_url.to_string(),
+        },
+        Ok(url) => url.origin().ascii_serialization(),
+        Err(_) => public_url.trim_end_matches('/').to_string(),
+    }
+}
+
+/// The way into this server from Tiny: a button that opens the app, and, for when it does not
+/// open (no Tiny yet, or one too old for the link), the address to add by hand.
+fn way_in(public_url: &str) -> String {
+    format!(
+        "<a class=\"button\" id=\"open-tiny\" href=\"{open}\">Open Tiny</a>\n\
+         <p class=\"note\" id=\"server-address\">Tiny didn't open? In Tiny, add the server \
+         <strong>{address}</strong>. No Tiny yet? <a id=\"get-tiny\" \
+         href=\"https://tinyclient.io/\">Get Tiny</a></p>",
+        open = escape(&app_signin_link(public_url)),
+        address = escape(&shown_address(public_url)),
+    )
+}
+
+/// The server's own address opened in a browser: say what it is and how to get in, rather than
+/// a bare 404. It names no community: its name and icon are for members.
+async fn home_page(Extension(sign_in): Extension<SignIn>) -> Response {
+    let body = format!(
+        "<section class=\"stack\">\n\
+         <p>This is a Tiny server. You sign in to it from the Tiny app.</p>\n{}\n</section>",
+        way_in(sign_in.public_url())
+    );
+    render("Tiny server", "home", "", None, "Tiny server", &body)
+}
+
 async fn claim_page(Extension(sign_in): Extension<SignIn>) -> Response {
-    let open = escape(&app_signin_link(sign_in.public_url()));
+    let way_in = way_in(sign_in.public_url());
     let body = format!(
         "<div id=\"form\" class=\"stack\">\n\
          <p id=\"who\">Checking your link…</p>\n\
@@ -1636,9 +1675,7 @@ async fn claim_page(Extension(sign_in): Extension<SignIn>) -> Response {
          </div>\n{CODES}\n\
          <section id=\"done\" class=\"stack\" hidden>\n\
          <p class=\"done-card\">All set. Open Tiny and sign in with your passkey.</p>\n\
-         <a class=\"button\" id=\"open-tiny\" href=\"{open}\">Open Tiny</a>\n\
-         <p class=\"note\">No Tiny yet? <a id=\"get-tiny\" href=\"https://tinyclient.io/\">Get \
-         Tiny</a></p>\n\
+         {way_in}\n\
          </section>"
     );
     // The server's name is filled in by the script once the link is checked: until then this
@@ -1657,7 +1694,7 @@ async fn claim_page(Extension(sign_in): Extension<SignIn>) -> Response {
 mod tests {
     use super::{
         app_signin_link, claim_url, creation_options, digest, display_name, label, page_url,
-        request_options, shaped, POLICY, SCRIPT,
+        request_options, shaped, shown_address, POLICY, SCRIPT,
     };
     use serde_json::json;
 
@@ -1686,6 +1723,26 @@ mod tests {
         assert_eq!(
             app_signin_link("http://192.168.1.5:8080"),
             "tinyclient://signin#http://192.168.1.5:8080"
+        );
+    }
+
+    #[test]
+    fn the_shown_address_is_what_a_person_types_into_tiny() {
+        assert_eq!(
+            shown_address("https://chat.example.org/"),
+            "chat.example.org"
+        );
+        assert_eq!(
+            shown_address("https://chat.example.org:443"),
+            "chat.example.org"
+        );
+        assert_eq!(
+            shown_address("https://chat.example.org:8443"),
+            "chat.example.org:8443"
+        );
+        assert_eq!(
+            shown_address("http://192.168.1.5:8080"),
+            "http://192.168.1.5:8080"
         );
     }
 
