@@ -87,7 +87,8 @@ const ALGS: [CoreJwsSigningAlgorithm; 3] = [
 
 /// How far ahead of this server's clock a token's `iat` may be, in seconds.
 const IAT_AHEAD: i64 = 60;
-/// How old a token's `iat` may be, in seconds. As long as a pending sign-in lives.
+/// How old a token's `iat` may be, in seconds. As long as a pending sign-in lives. A back-channel
+/// logout token is kept, by the hash of its `jti`, until its `iat` is this old.
 const IAT_BEHIND: i64 = 10 * 60;
 /// The least time between two key reads for an unknown key id.
 const REFETCH_EVERY: Duration = Duration::from_secs(10);
@@ -317,6 +318,19 @@ pub(crate) struct Logout {
     pub issuer: String,
     pub subject: Option<String>,
     pub sid: Option<String>,
+    /// The token's `jti`. Only its hash is kept, so that the token ends sessions once.
+    pub jti: String,
+    /// The token's `iat`, in seconds since the epoch.
+    issued: i64,
+}
+
+impl Logout {
+    /// The first second at which this token's `iat` is outside the window, ten minutes and one
+    /// second after it was issued: the window keeps its last second. Until then its `jti` is
+    /// refused when posted again; from then on the token is refused for its `iat`.
+    pub(crate) fn good_until(&self) -> i64 {
+        self.issued + IAT_BEHIND + 1
+    }
 }
 
 /// Why a callback or logout did not go through. Logged by kind; none of it goes to the browser.
@@ -859,7 +873,9 @@ impl Provider {
     }
 
     /// Checks a back-channel logout token: signature, `iss`, `aud`, `iat`, `exp` when present,
-    /// `jti`, the logout event, no `nonce`, and a `sub` or `sid`.
+    /// `jti`, the logout event, no `nonce`, and a `sub` or `sid`. The `jti` and `iat` go with the
+    /// result: the route keeps the hash of the `jti` until the `iat` leaves the window, so the
+    /// token works once.
     async fn logout(&self, token: &str) -> Result<Logout, Failure> {
         match self.verify_logout(token, &self.keys()) {
             Err(failure) if failure.no_key() => {
@@ -971,9 +987,11 @@ impl Provider {
                 return Err(Failure::Logout("expired"));
             }
         }
-        if !claims.get("jti").is_some_and(Value::is_string) {
-            return Err(Failure::Logout("no jti"));
-        }
+        let jti = claims
+            .get("jti")
+            .and_then(Value::as_str)
+            .ok_or(Failure::Logout("no jti"))?
+            .to_string();
         let event = claims
             .get("events")
             .and_then(Value::as_object)
@@ -1001,6 +1019,8 @@ impl Provider {
             issuer: self.issuer.as_str().to_string(),
             subject,
             sid,
+            jti,
+            issued,
         })
     }
 

@@ -98,9 +98,9 @@ No session.
 | `POST /v1/auth/start` | `{redirect_uri, code_challenge, code_challenge_method, state, invite?, provider?}`. `code_challenge_method` must be `S256`. `redirect_uri` must be `http://127.0.0.1:<port>/callback` or `http://[::1]:<port>/callback`. The client's `state` is 16 to 128 unreserved characters. `invite` is the token from `POST /v1/invites`. → `{authorize_url}` |
 | `GET /v1/auth/callback` | The provider's redirect. On success, `302` to the loopback redirect with `code` and the client's `state`. On failure, the same redirect with `error` of `not_member`, `banned`, `denied`, or `failed`. |
 | `POST /v1/auth/token` | `{code, code_verifier}` → `{token, user_id, email, display_name, role}`. This object does not include `owner`, `roles`, `permissions`, or `rank`; `GET /v1/me` does. |
-| `POST /v1/auth/backchannel-logout` | Form field `logout_token`. `200` with no body. A bad token is `400` `invalid_request`. Sessions for that provider `sid` or subject end. |
+| `POST /v1/auth/backchannel-logout` | Form field `logout_token`. `200` with no body. A bad token is `400` `invalid_request`. Sessions for that provider `sid` or subject end. A token works once: posted again while its `iat` is inside the window (60 seconds ahead to 10 minutes behind), it is refused the same way. |
 
-`start` keeps the pending sign-in for 10 minutes. The one-time code lives 60 seconds and is spent on the first `token` try, right or wrong. Both are stored as the SHA-256 of the secret. JSON errors on these routes: `bad_request`, `invalid_grant`, and `invalid_request` are `400`; a database failure is `500` `unavailable`.
+`start` keeps the pending sign-in for 10 minutes. The one-time code lives 60 seconds and is spent on the first `token` try, right or wrong. Both are stored as the SHA-256 of the secret. A back-channel logout token that ended sessions is kept the same way, by the SHA-256 of its issuer and `jti`, for as long as its `iat` can still be inside that window; the sweep deletes it after that. JSON errors on these routes: `bad_request`, `invalid_grant`, and `invalid_request` are `400`; a database failure is `500` `unavailable`.
 
 ### New accounts
 

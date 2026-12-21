@@ -2,6 +2,8 @@
 //!
 //! A pending sign-in lives 10 minutes and a one-time code 60 seconds. Both are found by the
 //! SHA-256 of a 32-byte random value and deleted on first use, whether or not that use succeeds.
+//! The `jti` of a back-channel logout token the server acted on is kept as a SHA-256 for the rest
+//! of the window its `iat` is inside, so the token works once.
 //! A person is `(issuer, subject)`; email never links accounts, and the same person at two
 //! providers is two accounts.
 
@@ -593,10 +595,60 @@ pub async fn end_provider_sessions(
     subject: Option<&str>,
     sid: Option<&str>,
 ) -> Result<u64, DbError> {
+    let mut tx = pool.begin().await?;
+    let ended = end_provider_sessions_in(&mut tx, issuer, subject, sid).await?;
+    tx.commit().await?;
+    Ok(ended)
+}
+
+/// [`end_provider_sessions`] for the logout token whose `jti` it is, which works once. The
+/// SHA-256 of the issuer, a newline, and the `jti` is kept until `good_until` (seconds since the
+/// epoch): the first second at which the token's `iat` is outside the window. It is kept in the
+/// same transaction as the end, so one happens with the other. `None` when it is already kept:
+/// the token was posted again inside its window, and nothing ends.
+pub async fn end_provider_sessions_once(
+    pool: &PgPool,
+    issuer: &str,
+    subject: Option<&str>,
+    sid: Option<&str>,
+    jti: &str,
+    good_until: i64,
+) -> Result<Option<u64>, DbError> {
+    let digest = token_digest(&format!("{issuer}\n{jti}"));
+    let mut tx = pool.begin().await?;
+    // Nothing comes back when the row is there and its window is not over. A row past its
+    // window is moved to the new one.
+    let kept: Option<bool> = sqlx::query_scalar(
+        "INSERT INTO auth_logout_tokens (jti_hash, expires_at)
+         VALUES ($1, to_timestamp($2::bigint))
+         ON CONFLICT (jti_hash) DO UPDATE
+            SET expires_at = EXCLUDED.expires_at, created_at = now()
+            WHERE auth_logout_tokens.expires_at <= now()
+         RETURNING true",
+    )
+    .bind(digest.as_slice())
+    .bind(good_until)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if kept.is_none() {
+        return Ok(None);
+    }
+    let ended = end_provider_sessions_in(&mut tx, issuer, subject, sid).await?;
+    tx.commit().await?;
+    Ok(Some(ended))
+}
+
+/// [`end_provider_sessions`] inside a transaction the caller owns and commits. It writes nothing
+/// for a subject the server never saw, and returns 0 with the transaction still open.
+async fn end_provider_sessions_in(
+    tx: &mut Transaction<'_, Postgres>,
+    issuer: &str,
+    subject: Option<&str>,
+    sid: Option<&str>,
+) -> Result<u64, DbError> {
     if subject.is_none() && sid.is_none() {
         return Ok(0);
     }
-    let mut tx = pool.begin().await?;
     let user_id: Option<String> = match subject {
         Some(subject) => {
             let found: Option<String> = sqlx::query_scalar(
@@ -604,7 +656,7 @@ pub async fn end_provider_sessions(
             )
             .bind(issuer)
             .bind(subject)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
             let Some(found) = found else {
                 return Ok(0);
@@ -623,7 +675,7 @@ pub async fn end_provider_sessions(
     .bind(issuer)
     .bind(sid)
     .bind(user_id.as_deref())
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
     let mut users: Vec<&String> = ended.iter().collect();
     users.sort();
@@ -633,7 +685,7 @@ pub async fn end_provider_sessions(
         // The provider has no account here, so the row names the person whose sessions ended.
         sqlx::query("SELECT set_config('app.user_id', $1, true)")
             .bind(user)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query(
             "INSERT INTO audit_log (actor_id, action, subject, detail)
@@ -644,14 +696,13 @@ pub async fn end_provider_sessions(
         .bind(user)
         .bind(issuer)
         .bind(count)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sqlx::query("SELECT app_emit('session.ended', jsonb_build_object('user_id', $1::text))")
             .bind(user)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
-    tx.commit().await?;
     Ok(ended.len() as u64)
 }
 
