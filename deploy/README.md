@@ -287,6 +287,26 @@ The release that moved the database owner password out of the serving container 
 
 `tenant/tenant.sh` runs this compose file once per community, each with its own project, networks, volumes, subnet, media port, database, roles, passwords and secrets. See `tenant/README.md`.
 
+## Staging a branch
+
+To test a server branch before merging to `main` (without touching the production community), run `deploy/staging-deploy.sh` against a dedicated staging host or directory:
+
+```sh
+# First-time setup: creates a passkey-only staging tenant
+sh deploy/staging-deploy.sh --init \
+  --host <user@staging-host> \
+  --dir /path/to/tinyserver-staging \
+  --chat-url https://staging.example.org \
+  --media-port 50001 \
+  --http-port 18001 \
+  <branch>
+
+# Subsequent deploys (or put TINYSERVER_STAGING_HOST and TINYSERVER_STAGING_DIR in deploy/.staging.env)
+sh deploy/staging-deploy.sh <branch>
+```
+
+`staging-deploy.sh` pulls `ghcr.io/tinycomms/tinyserver:<sha>` when published and falls back to building with BuildKit on the staging host (`--build` skips the pull). It refuses to target the production host and directory recorded in `AGENTS.md`.
+
 ## Housekeeping
 
 Every ten minutes the server deletes expired sessions, expired invites nobody used, expired idempotency keys, sign-ins nobody finished, and one-time codes nobody redeemed. Accepted invites stay in the invite list.

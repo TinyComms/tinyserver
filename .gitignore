@@ -5,4 +5,5 @@
 /uploads
 # Tenants made by deploy/tenant/tenant.sh: env files with passwords, secrets, backup keys.
 /deploy/tenant/tenants/
+/deploy/.staging.env
 *.age.partial
