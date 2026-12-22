@@ -271,6 +271,24 @@ The release that moved the database owner password out of the serving container 
 - **Sign-in limiter.** It counts the connection's own address and believes `cf-connecting-ip` only from a trusted proxy. The default trusts private, loopback, link-local and 100.64.0.0/10 peers, which covers cloudflared on the `inside` network. To trust only the tunnel, set `TINYSERVER_TRUSTED_PROXIES=172.30.53.10` (or your `TINYSERVER_TUNNEL_IP`); a proxy with a public address must be listed; `none` believes no header.
 - **Single-container setups** that run the image on its own and pass `DATABASE_URL_MIGRATE` keep working: the entrypoint still migrates and bootstraps when that variable is set, then drops it before serving. That keeps the owner role in the serving process; prefer running `tinyserver migrate` and `tinyserver bootstrap` as a separate step.
 
+## Health check
+
+The `tinyserver` container has a health check: every 30 seconds Compose runs `tinyserver health`
+inside it, which asks `GET /health` on the socket `BIND` names and exits 0 on `200`. The first 20
+seconds after a start do not count, and the container is unhealthy after three failures in a row.
+`docker compose ps` shows it, and the tunnel starts only once the server is healthy.
+
+`/health` answers `503` when the database or the schema cannot be read, and once the media
+server has stopped. **A container that is unhealthy is not restarted by Compose on its own.**
+`restart: unless-stopped` restarts a process that exits, as the server does when the media server
+stops, and not one that keeps running and stops answering. To restart that too, add a watchdog
+that restarts unhealthy containers, such as the `autoheal` sidecar with the label `autoheal=true`
+on `tinyserver`. That is a choice for whoever runs the host; the compose files here do not make it.
+
+The check needs an image that has `tinyserver health`. With an older image the command is
+missing, the container stays unhealthy and the tunnel does not start: use the compose files of
+the release the image comes from.
+
 ## Stopping
 
 `docker stop` sends SIGTERM. The server ends every call, finishes the requests it has, and exits.

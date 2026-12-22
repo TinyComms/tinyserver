@@ -43,7 +43,9 @@ services:
 
   tunnel:
     depends_on: !override
-      - tinyserver
+      # As in compose.yml: only once the server answers.
+      tinyserver:
+        condition: service_healthy
 
   # Not started. A profile nothing turns on keeps the services in the file without running them.
   pocket-id:

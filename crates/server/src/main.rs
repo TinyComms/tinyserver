@@ -1,4 +1,5 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -31,6 +32,9 @@ enum Command {
     },
     /// Serve HTTP and the live socket, and media when `TINYSERVER_PUBLIC_IP` is set.
     Serve,
+    /// The container's health check: ask `GET /health` where `BIND` says the server listens, and
+    /// exit 0 when it answers 200. For Compose's `healthcheck`; the image has no HTTP client.
+    Health,
     /// List every account's sign-in identities: user id, display name, issuer, subject.
     Identities,
     /// Point an account's identity at an issuer to a new subject, for a provider whose subjects
@@ -129,6 +133,7 @@ async fn run(logs: log_policy::LogGuard) -> anyhow::Result<()> {
             serve().await?;
         }
         Command::Identities => identities().await?,
+        Command::Health => health()?,
         Command::RelinkIdentity {
             user_id,
             subject,
@@ -370,6 +375,50 @@ fn join_code(origin: &str, token: &str) -> Option<String> {
     }
     let hex: String = origin.bytes().map(|byte| format!("{byte:02x}")).collect();
     Some(format!("tc1.{hex}.{token}"))
+}
+
+/// `tinyserver health`: `GET /health` on the socket `BIND` names, as the compose health check runs
+/// it inside the container. A server that binds every interface is asked on the loopback.
+fn health() -> anyhow::Result<()> {
+    let bind: SocketAddr = env_var("BIND")
+        .unwrap_or_else(|_| "127.0.0.1:8080".to_string())
+        .parse()
+        .context("BIND is not a socket address")?;
+    let ip = match bind.ip() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        set => set,
+    };
+    let address = SocketAddr::new(ip, bind.port());
+    match probe(address, Duration::from_secs(3))? {
+        200 => Ok(()),
+        status => bail!("GET /health on {address} answered {status}"),
+    }
+}
+
+/// The status code of `GET /health` on `address`, or an error when nothing answers in `within`.
+fn probe(address: SocketAddr, within: Duration) -> anyhow::Result<u16> {
+    let mut stream = TcpStream::connect_timeout(&address, within)
+        .with_context(|| format!("connect {address}"))?;
+    stream
+        .set_read_timeout(Some(within))
+        .context("set a read timeout")?;
+    stream
+        .set_write_timeout(Some(within))
+        .context("set a write timeout")?;
+    write!(
+        stream,
+        "GET /health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut answer = String::new();
+    stream
+        .read_to_string(&mut answer)
+        .with_context(|| format!("read from {address}"))?;
+    let line = answer.lines().next().context("an empty answer")?;
+    line.split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .with_context(|| format!("no status code in {line:?}"))
 }
 
 async fn serve() -> anyhow::Result<()> {
@@ -900,7 +949,7 @@ fn env_var(name: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{join_code, join_url, passkeys_refused};
+    use super::{join_code, join_url, passkeys_refused, probe};
 
     #[test]
     fn an_ip_public_url_is_refused_with_what_to_use_instead() {
@@ -942,5 +991,37 @@ mod tests {
             Some("tc1.68747470733a2f2f612e62.tok-en_1")
         );
         assert_eq!(join_code("  ", "t"), None);
+    }
+
+    #[test]
+    fn the_health_check_reads_the_status_code_of_what_answers() {
+        use std::io::{BufRead, Write};
+        use std::time::Duration;
+        for (status, expected) in [("200 OK", 200), ("503 Service Unavailable", 503)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let answered = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                // The request's headers, read line by line until the empty line that ends them.
+                let mut asked = String::new();
+                let mut reader = std::io::BufReader::new(&mut socket);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    asked.push_str(&line);
+                }
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+                asked
+            });
+            assert_eq!(
+                probe(address, Duration::from_secs(3)).unwrap(),
+                expected,
+                "{status}"
+            );
+            let asked = answered.join().unwrap();
+            assert!(asked.starts_with("GET /health HTTP/1.1\r\n"), "{asked}");
+        }
     }
 }

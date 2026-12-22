@@ -155,6 +155,15 @@ services:
     ports:
       - "${TINYSERVER_MEDIA_PORT:-50000}:${TINYSERVER_MEDIA_PORT:-50000}/udp"
       - "${TINYSERVER_MEDIA_PORT:-50000}:${TINYSERVER_MEDIA_PORT:-50000}/tcp"
+    # Healthy while `GET /health` answers 200. The server binary asks inside the container, as
+    # the image has no HTTP client. The tunnel waits for this (see `tunnel`); a container that is
+    # unhealthy is not restarted by Compose on its own (deploy/README.md, "Health check").
+    healthcheck:
+      test: ["CMD", "tinyserver", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -342,8 +351,11 @@ services:
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN}
     depends_on:
-      - tinyserver
-      - pocket-id
+      # Only once the server answers, so the tunnel does not take requests it cannot pass on.
+      tinyserver:
+        condition: service_healthy
+      pocket-id:
+        condition: service_healthy
     restart: unless-stopped
     read_only: true
     cap_drop:
