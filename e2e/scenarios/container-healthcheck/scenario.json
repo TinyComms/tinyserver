@@ -1,0 +1,10 @@
+{
+  "id": "container-healthcheck",
+  "title": "The server container has a health check that asks /health, and the tunnel waits for the server to be healthy",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": [],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "the compose files as text and the probe against a listener on loopback; no container was started",
+  "native_client_proof": "no client is involved: the change is the container's health check and what the tunnel waits for"
+}
