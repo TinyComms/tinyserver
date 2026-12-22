@@ -33,4 +33,5 @@ run bin tinyserver tests::the_health_check_does_not_wait_for_the_end_of_the_answ
 run bin tinyserver tests::the_health_check_reads_a_status_line_even_when_what_follows_is_not_utf8
 run bin tinyserver tests::the_health_check_gives_up_on_a_first_line_that_has_no_end
 run bin tinyserver tests::the_health_check_gives_up_when_nothing_answers_in_the_time_allowed
-printf '%s\n' 'PASS: 10 tests, the compose files and the probe. No container was started.'
+run bin tinyserver tests::the_health_check_says_so_when_nothing_listens_yet
+printf '%s\n' 'PASS: 11 tests, the compose files and the probe. No container was started.'

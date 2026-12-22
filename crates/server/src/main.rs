@@ -406,8 +406,8 @@ const DEFAULT_BIND: &str = "127.0.0.1:8080";
 /// and the probe runs in the server's own memory limit.
 const MAX_STATUS_LINE: usize = 8192;
 
-/// The socket `BIND` names, or `DEFAULT_BIND` when it is unset or empty, as compose passes
-/// `${NAME:-}` through as empty. What `serve` listens on and `probe_target` asks.
+/// The socket `BIND` names, or `DEFAULT_BIND` when it is unset or empty. What `serve` listens on
+/// and `probe_target` asks.
 fn bind_address(bind: Option<&str>) -> Result<SocketAddr, std::net::AddrParseError> {
     bind.filter(|value| !value.is_empty())
         .unwrap_or(DEFAULT_BIND)
@@ -560,8 +560,9 @@ async fn serve() -> anyhow::Result<()> {
 }
 
 /// The OIDC providers from the environment, discovered. A provider that cannot be reached is
-/// tried again for about a minute, since it may be starting next to this server; a wrong issuer
-/// or setting stops the start at once.
+/// tried 13 times, 5 seconds apart and each within 20 seconds, since it may be starting next to
+/// this server: 320 seconds at the most (`DISCOVERY_TRIES`, `DISCOVERY_PAUSE`, `PROVIDER_TIMEOUT`).
+/// A wrong issuer or setting stops the start at once.
 async fn sign_in() -> anyhow::Result<api::SignIn> {
     let session_days = match env_var("TINYSERVER_SESSION_MAX_DAYS") {
         Err(_) => 30,
@@ -1121,7 +1122,7 @@ mod tests {
             socket("192.0.2.10:9000")
         );
         assert_eq!(probe_target(Some("[::1]:9000")), socket("[::1]:9000"));
-        // Unset, or empty as compose passes it, is the default the server listens on.
+        // Unset, or empty, is the default the server listens on.
         assert_eq!(probe_target(None), socket("127.0.0.1:8080"));
         assert_eq!(probe_target(Some("")), socket("127.0.0.1:8080"));
         // What is not a socket address is an error, not a guess.
@@ -1183,6 +1184,21 @@ mod tests {
             "a first line is read only up to a limit"
         );
         answered.join().expect("the listener's thread ends");
+    }
+
+    #[test]
+    fn the_health_check_says_so_when_nothing_listens_yet() {
+        use std::time::Duration;
+        // The most common answer during a start: the port is not open yet. A listener is bound
+        // and closed again, so the port was free a moment ago.
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("a listener on the loopback");
+        let address = listener.local_addr().expect("the listener's address");
+        drop(listener);
+        assert!(
+            probe(address, Duration::from_secs(3)).is_err(),
+            "nothing listens there yet"
+        );
     }
 
     #[test]

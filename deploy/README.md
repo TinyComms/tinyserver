@@ -280,13 +280,20 @@ the server binds every interface for the tunnel, and only an address can be aske
 is unhealthy after three failures in a row, `docker compose ps` shows it, and the tunnel starts
 only once the server is healthy.
 
-**`docker compose up -d` waits for that.** It returns once the check has passed, so within 30
-seconds of the server's first answer. It fails with `dependency failed to start: container … is
-unhealthy` when three probes in a row fail after the start period, which is 7 minutes after a
-start that never answers. A failed `up` leaves the tunnel created and not started, and nothing
-starts it later, not even when the server answers after all: run `docker compose up -d` again
-then. `deploy/release-cut.sh` runs the same `up`, so a start that fails this way ends the deploy
-with the new tree in place and no tunnel.
+**`docker compose up -d` waits for that.** It returns once the check has passed: within 5 seconds
+of the server's first answer (30 on Docker Engine 25 and 26, which probe every 30 seconds from the
+start; 27 and later every 5 seconds while the container is starting). It fails with `dependency
+failed to start: container … is unhealthy` when three probes in a row fail after the start period,
+about 7 minutes after a start where the server keeps running and never answers. A failed `up`
+leaves the tunnel created and not started, and nothing starts it later, not even when the server
+answers after all: run `docker compose up -d` again then. `deploy/release-cut.sh` runs the same
+`up`, so a start that fails this way ends the deploy with the new tree in place and no tunnel.
+
+**A server that exits while starting is not that case.** When its sign-in provider stays
+unreachable, `sign_in` gives up after its 13 tries, the process exits, and `restart: unless-stopped`
+starts it again. Each start begins the check anew, and `up -d` waits through the restarts without
+failing, until one start answers or somebody interrupts it. In `deploy/release-cut.sh` that is a
+visit that does not return: interrupt it, see to the provider, and run `docker compose up -d` again.
 
 The start period is 340 seconds because the server does not listen until it has reached its
 sign-in provider, and it keeps trying one that is not ready: 13 tries, each allowed 20 seconds,

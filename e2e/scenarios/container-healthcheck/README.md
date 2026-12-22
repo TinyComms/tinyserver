@@ -8,7 +8,9 @@ Run `sh e2e/scenarios/container-healthcheck/run.sh`. It needs no database and st
 container: it reads the compose files as text and talks to a listener on loopback.
 
 The driver runs these tests by name, each on its own, with `cargo test --locked -p tinyserver`
-(the crate in `crates/server`):
+(the crate in `crates/server`). A `--test` target is given the bare name of its test, as the test
+binary knows it; the binary's unit tests are `tests::<name>`. The list below names them as
+nextest does:
 
 - `deploy_compose::the_server_has_a_health_check_and_the_tunnel_waits_for_it` reads
   `deploy/compose.yml` and `deploy/compose.passkey.yml`. The server service has a `healthcheck`
@@ -39,6 +41,8 @@ The driver runs these tests by name, each on its own, with `cargo test --locked 
   than the probe reads. It ends with a message that says so.
 - `tests::the_health_check_gives_up_when_nothing_answers_in_the_time_allowed`: a port takes the
   connection and never answers. The probe ends within its time with a message that says so.
+- `tests::the_health_check_says_so_when_nothing_listens_yet`: the port is not open yet, the most
+  common answer during a start. The probe ends with an error.
 
 What the tests do not show: that Compose accepts the files (`docker compose config` was not
 run), that the check runs inside a real container, and that `docker compose up -d` waits and
