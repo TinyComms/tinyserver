@@ -129,11 +129,22 @@ async fn migrated_to(db: &PgPool, version: i64) {
         .unwrap_or_else(|error| panic!("the migrate of version {version}: {error}"));
 }
 
+/// The result of that migrate, for a test that wants the refusal.
+async fn migrate_of(db: &PgPool, version: i64) -> Result<(), MigrateError> {
+    image_through(version).await.run(db).await
+}
+
 /// The version in a rollback script's name: 49 for `0049_message_mentions.down.sql`.
 fn version_of(path: &Path) -> Option<i64> {
     let name = path.file_name()?.to_str()?;
     let (number, _) = name.strip_suffix(".down.sql")?.split_once('_')?;
     number.parse().ok()
+}
+
+/// The version in a migration's name: 62 for `0062_passkey_upgrade.sql`.
+fn migration_version(path: &Path) -> Option<i64> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".sql")?;
+    name.split_once('_')?.0.parse().ok()
 }
 
 /// Every rollback script, by the version in its name.
@@ -185,6 +196,26 @@ async fn schema(db: &PgPool) -> Schema {
     schema
 }
 
+/// Fails unless the reading holds `key`; when it does not, it says what else of that kind and
+/// name it holds.
+fn assert_seen(held: &Schema, key: &str) {
+    if held.contains_key(key) {
+        return;
+    }
+    let (kind, name) = key.split_once(' ').map_or((key, ""), |(kind, rest)| {
+        (kind, rest.split('(').next().unwrap_or(rest))
+    });
+    let near: Vec<&str> = held
+        .keys()
+        .filter(|object| object.starts_with(kind) && object.contains(name))
+        .map(String::as_str)
+        .collect();
+    panic!(
+        "the reading holds no {key}; of that kind and name it holds {near:?}, and {} objects in all",
+        held.len()
+    );
+}
+
 /// Fails unless the database is as `found` was: the rollback leaves the objects the migration
 /// found, each with the definition it had, and nothing the migration made.
 async fn assert_same_schema(found: &Schema, db: &PgPool, version: i64) {
@@ -228,8 +259,6 @@ async fn assert_record_removed(db: &PgPool, version: i64) {
 /// A scratch database the owner migrated.
 struct Scratch {
     db: PgPool,
-    /// How to reach it, for a connection of its own.
-    options: PgConnectOptions,
 }
 
 /// Makes a scratch database as `app_owner` and runs `test` on it. The database is dropped
@@ -264,11 +293,7 @@ where
         .await
         .expect("the owner's pool on the scratch database");
 
-    let outcome = tokio::spawn(test(Scratch {
-        db: db.clone(),
-        options: owner.database(&name),
-    }))
-    .await;
+    let outcome = tokio::spawn(test(Scratch { db: db.clone() })).await;
 
     db.close().await;
     // A closed pool can leave idle backends behind, and DROP DATABASE waits on them.
@@ -306,11 +331,9 @@ async fn rolling_back_0045_leaves_the_schema_its_migration_found() {
             "the reading does not see the column 0045 adds"
         );
         migrated_to(&scratch.db, 45).await;
-        assert!(
-            schema(&scratch.db)
-                .await
-                .contains_key("column public.messages.deleted_by"),
-            "the reading does not see the column 0045 adds"
+        assert_seen(
+            &schema(&scratch.db).await,
+            "column public.messages.deleted_by",
         );
 
         rolled_back(&scratch.db, 45).await;
@@ -333,14 +356,17 @@ async fn rolling_back_0049_to_0051_leaves_the_schema_after_0048() {
             found.insert(version, schema(&scratch.db).await);
         }
         // The reading sees what they changed, so it is not blind to what a rollback must undo.
-        assert!(found[&48]
-            .contains_key("function public.app_post_message(uuid, text, uuid, text, uuid[])"));
-        assert!(!found[&49]
-            .contains_key("function public.app_post_message(uuid, text, uuid, text, uuid[])"));
-        assert!(found[&49].contains_key("relation public.message_mentions"));
-        assert!(found[&49].contains_key("function public.app_unread_mentions(text, uuid)"));
-        assert!(found[&50].contains_key("index public.messages_body_search"));
-        assert!(found[&51].contains_key("column public.attachments.is_preview"));
+        // A function's key names its arguments as the reading does: with their names.
+        let post = "function public.app_post_message(p_conversation uuid, p_body text, p_reply uuid, p_client text, p_attachments uuid[])";
+        assert_seen(&found[&48], post);
+        assert!(!found[&49].contains_key(post));
+        assert_seen(&found[&49], "relation public.message_mentions");
+        assert_seen(
+            &found[&49],
+            "function public.app_unread_mentions(p_kind text, p_conversation uuid)",
+        );
+        assert_seen(&found[&50], "index public.messages_body_search");
+        assert_seen(&found[&51], "column public.attachments.is_preview");
 
         // In reverse order, as an operator runs them.
         for version in [51, 50, 49] {
@@ -354,8 +380,7 @@ async fn rolling_back_0049_to_0051_leaves_the_schema_after_0048() {
         migrated_to(&scratch.db, 48).await;
 
         // The record is what stops an image. One left behind, as these scripts left it, and the
-        // same migrate refuses the database. The connection is the refused run's own: the lock a
-        // refused run keeps goes when it closes.
+        // same migrate refuses the database.
         sqlx::query(
             "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
              VALUES (51, 'left behind', true, decode('00', 'hex'), 0)",
@@ -363,15 +388,31 @@ async fn rolling_back_0049_to_0051_leaves_the_schema_after_0048() {
         .execute(&scratch.db)
         .await
         .expect("leave a record behind");
-        let mut connection = PgConnection::connect_with(&scratch.options)
-            .await
-            .expect("connect to the scratch database");
-        let refused = image_through(48).await.run(&mut connection).await;
+        let refused = migrate_of(&scratch.db, 48).await;
         assert!(
             matches!(refused, Err(MigrateError::VersionMissing(51))),
             "the 0048 image's migrate did not refuse a record left behind: {refused:?}"
         );
-        connection.close().await.expect("close the connection");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rolling_back_0062_leaves_the_schema_after_0061() {
+    with_scratch_database(|scratch| async move {
+        migrated_to(&scratch.db, 61).await;
+        let found = schema(&scratch.db).await;
+        let check = "constraint public.passkey_ceremonies.passkey_ceremonies_kind_check";
+        let peek = "function public.app_passkey_upgrade_peek(p_id_hash bytea)";
+        assert_seen(&found, check);
+        assert!(!found.contains_key(peek));
+        migrated_to(&scratch.db, 62).await;
+        assert_seen(&schema(&scratch.db).await, peek);
+        rolled_back(&scratch.db, 62).await;
+        assert_same_schema(&found, &scratch.db, 62).await;
+        assert_record_removed(&scratch.db, 62).await;
+        // The 0061 image starts: its migrate finds no record it does not carry, nothing to apply.
+        migrated_to(&scratch.db, 61).await;
     })
     .await;
 }
@@ -385,8 +426,8 @@ fn every_down_script_is_one_transaction_and_removes_its_own_record() {
         let text = std::fs::read_to_string(path)
             .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
         // The statements, without blank lines and comments.
+        let text = text.replace("\r\n", "\n");
         let mut statements = text
-            .replace("\r\n", "\n")
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with("--"));
@@ -405,5 +446,24 @@ fn every_down_script_is_one_transaction_and_removes_its_own_record() {
         broken.is_empty(),
         "a rollback script is one transaction that ends by removing its own record:\n{}",
         broken.join("\n")
+    );
+
+    // From the first script's version on, every migration has a script. A rollback that is only
+    // a comment in the migration file is none: it has no transaction and leaves the record the
+    // previous image refuses to start on.
+    let mut migrations: Vec<i64> = std::fs::read_dir(crate_dir("migrations"))
+        .expect("read crates/db/migrations")
+        .map(|entry| entry.expect("an entry of crates/db/migrations").path())
+        .filter_map(|path| migration_version(&path))
+        .collect();
+    migrations.sort_unstable();
+    let first = scripts[0].0;
+    let without_script: Vec<i64> = migrations
+        .into_iter()
+        .filter(|version| *version >= first && !scripts.iter().any(|(script, _)| script == version))
+        .collect();
+    assert!(
+        without_script.is_empty(),
+        "migrations with no script in crates/db/rollback: {without_script:?}"
     );
 }
