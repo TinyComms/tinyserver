@@ -1113,7 +1113,7 @@ async fn call_join(
             Ok(false) => hub.end_room(room_id, Reason::RoomDeleted),
             Ok(true) => hub.kick_seat(room_id, &me.user_id, Reason::Removed),
             Err(error) => {
-                tracing::warn!(%error, "room check failed");
+                tracing::warn!(%error, "the room read after a seat failed");
                 hub.kick_seat(room_id, &me.user_id, Reason::Removed);
             }
         }
