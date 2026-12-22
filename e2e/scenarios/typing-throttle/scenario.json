@@ -1,0 +1,10 @@
+{
+  "id": "typing-throttle",
+  "title": "A typing frame has a rate of its own, and in a channel everyone can view it costs no permission lookup per member",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": ["server", "isolated-postgres", "two-people"],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "server integration against a real Postgres, not released-client or native GUI certification",
+  "native_client_proof": "the released client sends a typing frame at most every 8 s per conversation and never meets the rate; it shows typing for 8 s in a direct and ignores it in channels, so it sees nothing change"
+}
