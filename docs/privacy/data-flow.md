@@ -68,7 +68,7 @@ Visible to S even when encrypted: who posted, which conversation, the minute a c
 |---|---|---|---|---|
 | 1 | C to S via CF | `POST /v1/media` multipart: the file plus optional width, height, duration | TLS only | |
 | 2 | S | Type policy: extension, declared MIME and sniffed type must agree; PE and ELF refused; images re-encoded in the server process; zip central directory checked | The server parses untrusted content | |
-| 3 | S to FS | The file is written once as `{upload dir}/{uuid}` (`std::fs::write`, `crates/db/src/messages.rs`) | Plaintext at rest | The file |
+| 3 | S to FS | The file is written once as `{upload dir}/{uuid}` (`tokio::fs::write`, `crates/db/src/messages.rs`) | Plaintext at rest | The file |
 | 4 | S to AV | The file is sent over TCP to clamd on the `media` network, plus three in-process YARA rules | Plaintext on the Docker network | clamd may log; its logging was not reviewed |
 | 5 | S to DB | After a clean verdict: an `attachments` row with the **original file name**, MIME, kind, byte size, dimensions | Plaintext | `attachments.name`, `mime` |
 | 6 | Download | `GET /v1/media/{id}` with the session, and optionally the HMAC-signed query (`ex`, `is`, `hm`, 24 hour life) | TLS | |

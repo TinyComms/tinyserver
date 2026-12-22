@@ -1060,10 +1060,13 @@ async fn download(
         }
     }
     let file = open_attachment(&pool, &caller, &id).await.map_err(lift)?;
-    Ok(file_response(file.name, file.mime, file.bytes))
+    Ok(file_response(file.name, file.mime, file.file, file.len))
 }
 
-fn file_response(name: String, mime: String, bytes: Vec<u8>) -> Response {
+/// A `200` whose body is the file, read from disk in pieces as it is sent: no buffer holds the
+/// whole attachment. `Content-Length` is said here, because the pieces do not know it; without
+/// it the client would be told to read until the server closes, which is not what it gets today.
+fn file_response(name: String, mime: String, file: tokio::fs::File, len: u64) -> Response {
     let inline = matches!(
         mime.as_str(),
         "image/png" | "image/jpeg" | "image/webp" | "image/gif"
@@ -1073,10 +1076,13 @@ fn file_response(name: String, mime: String, bytes: Vec<u8>) -> Response {
     let fallback = if inline { "inline" } else { "attachment" };
     let disposition = HeaderValue::from_str(&content_disposition(&name, inline))
         .unwrap_or_else(|_| HeaderValue::from_static(fallback));
-    let mut response = (StatusCode::OK, bytes).into_response();
+    let mut response = (StatusCode::OK, crate::e2ee_link::pieces(file, len)).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, mime);
     headers.insert(header::CONTENT_DISPOSITION, disposition);
+    if let Ok(value) = HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
     response
 }
 
