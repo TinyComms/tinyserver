@@ -32,9 +32,11 @@ services:
     # compose.yml's check runs `tinyserver health`, which the stand-in image does not have. The
     # check cannot be taken away either: the tunnel waits for a healthy server (compose.yml,
     # `tunnel`), and a full `up -d` starts the tunnel, as the end of a restore does
-    # (deploy/tenant/operator.sh). So the stand-in keeps a check, one that passes at once.
+    # (deploy/tenant/operator.sh). So the stand-in keeps a check, one that passes at once. It is
+    # asked at once too: the 30s of compose.yml would be added to every `up -d` of a check.
     healthcheck:
       test: ["CMD", "true"]
+      interval: 1s
     depends_on: !override
       postgres:
         condition: service_healthy
