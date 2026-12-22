@@ -2,7 +2,7 @@
 
 Run `sh e2e/scenarios/claim-links-file-first/run.sh`. It needs no database and no
 server process: its three tests are unit tests of the server binary
-(`crates/server/src/auth_cmd.rs`), with a recorded stand-in for the minting that
+(`crates/server/src/auth_cmd.rs`), with a scripted stand-in that records each call for the minting that
 `db::mint_claim` does.
 
 Minting a link replaces that member's older one at once, and the new token is

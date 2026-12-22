@@ -226,8 +226,10 @@ async fn claim_links(
 /// The file is made before the first link. Minting one replaces that member's older link at
 /// once, and the new token is in this file and nowhere else, so a file made last would leave
 /// every chosen member with no link that works whenever it could not be written. Each row is
-/// written as its link is made, so a failure partway leaves in the file every link made before
-/// it.
+/// written as its link is made, and the file is ended on every way out, so a failure partway
+/// leaves in the file every link made before it. The error then says how many that is and where
+/// the file is: those links work, and an operator who throws the file away as a failed run
+/// would leave their members with none.
 async fn write_links<F, Fut>(
     out: &Path,
     members: &[&db::RosterRow],
@@ -239,22 +241,57 @@ where
     Fut: Future<Output = anyhow::Result<String>>,
 {
     let mut file = create_private(out)?;
-    put(&mut file, out, &row(&["user_id", "name", "email", "link"]))?;
+    let header = row(&["user_id", "name", "email", "link"]);
+    put(&mut file, out, &header)?;
+    let mut written = header.len() as u64;
+    let mut made = 0usize;
+    let mut failure = None;
     for member in members {
-        let token = mint(member.user_id.clone()).await?;
-        put(
-            &mut file,
-            out,
-            &row(&[
-                &member.user_id,
-                &member.display_name,
-                member.email.as_deref().unwrap_or(""),
-                &api::claim_url(public, &token),
-            ]),
-        )?;
+        let step = match mint(member.user_id.clone()).await {
+            Err(error) => Err(error.context(format!("no link was made for {}", member.user_id))),
+            Ok(token) => {
+                let line = row(&[
+                    &member.user_id,
+                    &member.display_name,
+                    member.email.as_deref().unwrap_or(""),
+                    &api::claim_url(public, &token),
+                ]);
+                match put(&mut file, out, &line) {
+                    Ok(()) => {
+                        written += line.len() as u64;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        // A line that did not land whole is cut off, so the file holds whole rows only.
+                        let _ = file.set_len(written);
+                        Err(error.context(format!(
+                            "the link made for {} is lost, as its line did not reach the file",
+                            member.user_id
+                        )))
+                    }
+                }
+            }
+        };
+        match step {
+            Ok(()) => made += 1,
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
     }
     finish_private(out, file);
-    Ok(members.len())
+    match failure {
+        Some(error) if made > 0 => Err(error.context(format!(
+            "{made} of {} links were made before that. They are in {} and work, each for its \
+             member only; the others were not made. Keep the file, and run again with a file \
+             that is free.",
+            members.len(),
+            out.display()
+        ))),
+        Some(error) => Err(error),
+        None => Ok(made),
+    }
 }
 
 async fn status(pool: &db::PgPool) -> anyhow::Result<()> {
@@ -456,7 +493,17 @@ mod tests {
         )
         .await;
 
-        assert!(made.is_err(), "nothing more is made after a link fails");
+        let error = made.expect_err("nothing more is made after a link fails");
+        // The operator is told what the file holds and where it is, as `main` prints the error.
+        let said = format!("{error:#}");
+        assert!(
+            said.contains(&format!(
+                "1 of 3 links were made before that. They are in {} and work",
+                out.display()
+            )),
+            "{said}"
+        );
+        assert!(said.contains("no link was made for grace"), "{said}");
         // Making Ada's link replaced her older one at once, so the file is where hers now is.
         assert_eq!(
             std::fs::read_to_string(&out).expect("the file, holding the links made until then"),

@@ -1,5 +1,5 @@
 #!/bin/sh
-# The server binary's unit tests for `auth claim-links`, with a recorded stand-in for the
+# The server binary's unit tests for `auth claim-links`, with a scripted stand-in that records each call for the
 # minting. No database and no server process: the real router is not in them.
 set -eu
 cd "$(dirname "$0")/../../.."
