@@ -1500,6 +1500,218 @@ async fn connect_and_speak_come_from_room_permissions() {
     .await;
 }
 
+/// Sends `request` from `ws` and returns once its room check is held, with the transaction
+/// whose lock holds it: commit that to let the join go on. `rooms` is locked here, so
+/// `app_call_access` waits before it reads a row. The check took its snapshot before it waited,
+/// so what the transaction commits is not seen by it. The session re-read beside it reads no
+/// room and is back already. The second room read, the one after the seat, is a new statement:
+/// that is what sees the commit.
+async fn held_join(
+    db: &common::TestDb,
+    ws: &mut Ws,
+    request: Value,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut gate = db.owner.begin().await.expect("gate");
+    sqlx::query("LOCK TABLE rooms IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *gate)
+        .await
+        .expect("lock rooms");
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .expect("gate pid");
+    ws.send(Message::text(request.to_string()))
+        .await
+        .expect("send");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                WHERE $1 = ANY (pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(&db.owner)
+            .await
+            .expect("activity");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the room check reached the gate");
+    gate
+}
+
+#[tokio::test]
+async fn losing_sight_of_a_room_while_joining_ends_only_the_joiners_seat() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let (a, a_token) = join(&db, &owner, "a@tinyserver.test", "member").await;
+        let (b, b_token) = join(&db, &owner, "b@tinyserver.test", "member").await;
+        let (c, c_token) = join(&db, &owner, "c@tinyserver.test", "member").await;
+        let lobby = room(&db, &owner, "Lobby").await;
+        let everyone = db::list_roles(&db.runtime, &owner)
+            .await
+            .expect("roles")
+            .into_iter()
+            .find(|role| role.default)
+            .expect("@everyone")
+            .id;
+        let server = serve(&db, Limits::default()).await;
+        let token = owner_token(&db).await;
+        let (mut owner_ws, _) = connect(&server, &token, None).await;
+        let (mut a_ws, _) = connect(&server, &a_token, None).await;
+        let (mut b_ws, _) = connect(&server, &b_token, None).await;
+        let (mut c_ws, _) = connect(&server, &c_token, None).await;
+        sit(&mut a_ws, &lobby.id, &a.user_id).await;
+        assert_eq!(durable(&mut owner_ws).await, joined(&lobby.id, &a.user_id));
+        sit(&mut b_ws, &lobby.id, &b.user_id).await;
+        assert_eq!(durable(&mut owner_ws).await, joined(&lobby.id, &b.user_id));
+        // c has heard of both, so what it reads next is all its own join.
+        for who in [&a.user_id, &b.user_id] {
+            assert_eq!(
+                until(&mut c_ws, "call.joined").await,
+                joined(&lobby.id, who)
+            );
+        }
+
+        // c's room check is held: it has started and waits on the lock before it reads. Meanwhile
+        // the room is hidden from @everyone. The check does not see that; the read after the
+        // seat does.
+        let mut gate = held_join(
+            &db,
+            &mut c_ws,
+            json!({"type": "call.join", "ref": "j", "room_id": lobby.id}),
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO room_overrides (room_id, role_id, allow, deny)
+             VALUES ($1::uuid, $2::uuid, 0, $3)",
+        )
+        .bind(&lobby.id)
+        .bind(&everyone)
+        .bind(db::perm::VIEW_CHANNEL)
+        .execute(&mut *gate)
+        .await
+        .expect("hide the room");
+        gate.commit().await.expect("open the gate");
+
+        // The join is refused after its seat was taken: `call.joined`, then its own `call.left`.
+        let reply = loop {
+            let value = durable(&mut c_ws).await;
+            if matches!(value["type"].as_str(), Some("ok" | "error")) {
+                break value;
+            }
+        };
+        assert_eq!(
+            reply,
+            json!({"type": "error", "ref": "j", "code": "not_found"})
+        );
+        // The seat was taken first. If this times out, the held check saw the override: the
+        // barrier this test rests on is gone.
+        let seated = tokio::time::timeout(WAIT, until(&mut c_ws, "call.joined")).await;
+        assert_eq!(
+            seated.expect("c took a seat"),
+            joined(&lobby.id, &c.user_id)
+        );
+        assert_eq!(
+            until(&mut c_ws, "call.left").await,
+            left(&lobby.id, &c.user_id, "removed")
+        );
+        // Nobody else leaves: the room is still there, so its call goes on.
+        assert_eq!(
+            until(&mut owner_ws, "call.left").await,
+            left(&lobby.id, &c.user_id, "removed")
+        );
+        let another = tokio::time::timeout(Duration::from_millis(400), async {
+            loop {
+                let value = durable(&mut owner_ws).await;
+                if value["type"] == "call.left" {
+                    break value;
+                }
+            }
+        })
+        .await;
+        assert!(another.is_err(), "another seat ended: {another:?}");
+        let (_, ready) = connect(&server, &token, None).await;
+        assert_eq!(
+            ready["calls"],
+            json!([occupancy(&lobby.id, &[&a.user_id, &b.user_id])])
+        );
+    })
+    .await;
+}
+
+/// The other half of the read after the seat: a room that is really gone ends its call.
+#[tokio::test]
+async fn a_room_deleted_while_its_joiners_room_check_is_held_ends_as_room_deleted() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let (a, a_token) = join(&db, &owner, "a@tinyserver.test", "member").await;
+        let (c, c_token) = join(&db, &owner, "c@tinyserver.test", "member").await;
+        let lobby = room(&db, &owner, "Lobby").await;
+        let server = serve(&db, Limits::default()).await;
+        let token = owner_token(&db).await;
+        let (mut owner_ws, _) = connect(&server, &token, None).await;
+        let (mut a_ws, _) = connect(&server, &a_token, None).await;
+        let (mut c_ws, _) = connect(&server, &c_token, None).await;
+        sit(&mut a_ws, &lobby.id, &a.user_id).await;
+        assert_eq!(durable(&mut owner_ws).await, joined(&lobby.id, &a.user_id));
+        assert_eq!(
+            until(&mut c_ws, "call.joined").await,
+            joined(&lobby.id, &a.user_id)
+        );
+
+        // The room is deleted while c's room check is held. The check does not see that; the
+        // read after the seat does.
+        let mut gate = held_join(
+            &db,
+            &mut c_ws,
+            json!({"type": "call.join", "ref": "j", "room_id": lobby.id}),
+        )
+        .await;
+        sqlx::query("DELETE FROM rooms WHERE id = $1::uuid")
+            .bind(&lobby.id)
+            .execute(&mut *gate)
+            .await
+            .expect("delete the room");
+        gate.commit().await.expect("open the gate");
+
+        let reply = loop {
+            let value = durable(&mut c_ws).await;
+            if matches!(value["type"].as_str(), Some("ok" | "error")) {
+                break value;
+            }
+        };
+        assert_eq!(
+            reply,
+            json!({"type": "error", "ref": "j", "code": "not_found"})
+        );
+        let seated = tokio::time::timeout(WAIT, until(&mut c_ws, "call.joined")).await;
+        assert_eq!(
+            seated.expect("c took a seat"),
+            joined(&lobby.id, &c.user_id)
+        );
+        // Both seats end, a's along with c's, and only because the room is gone.
+        let mut ended = Vec::new();
+        for _ in 0..2 {
+            let frame = until(&mut owner_ws, "call.left").await;
+            assert_eq!(frame["reason"], "room_deleted", "{frame}");
+            ended.push(frame["user_id"].as_str().expect("user").to_string());
+        }
+        ended.sort();
+        // The ids are random, so the expected side is sorted as well.
+        let mut seats = vec![a.user_id.clone(), c.user_id.clone()];
+        seats.sort();
+        assert_eq!(ended, seats);
+        let (_, ready) = connect(&server, &token, None).await;
+        assert_eq!(ready["calls"], json!([]));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_timeout_and_a_ban_end_calls_and_a_ban_closes_sockets() {
     run(|db| async move {
