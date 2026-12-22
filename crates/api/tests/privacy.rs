@@ -4,7 +4,7 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
-use common::{first_owner, join, run, session, Call};
+use common::{first_owner, join, run, session, Call, TestDb};
 use serde_json::{json, Value};
 
 fn emails(members: &Value) -> Vec<(String, Option<String>)> {
@@ -223,6 +223,105 @@ async fn deleting_an_account_removes_the_person_and_what_they_said() {
                 .await
                 .expect("audit");
         assert_eq!(deleted, 1);
+    })
+    .await;
+}
+
+/// The plan Postgres draws for `statement` in this database, with `key` as its one parameter.
+/// The outbox here is empty, and on a table of a page or less the planner reads every row rather
+/// than walk an index, whatever the indexes are. So that the plan says whether an index *can*
+/// serve the statement, sequential scans and plain index scans are priced out of the room. What
+/// is left for a WHERE that an index fits is a bitmap of that index; for one that no index fits,
+/// a sequential scan or a walk of the whole primary key. A plan names an index only by using it.
+async fn plan_of(db: &TestDb, statement: &str, key: &str) -> String {
+    let mut tx = db.owner.begin().await.expect("begin");
+    for setting in ["enable_seqscan", "enable_indexscan"] {
+        sqlx::query(&format!("SET LOCAL {setting} = off"))
+            .execute(&mut *tx)
+            .await
+            .expect("setting");
+    }
+    let plan: String = sqlx::query_scalar(&format!("EXPLAIN (FORMAT JSON) {statement}"))
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("explain");
+    tx.rollback().await.expect("rollback");
+    plan
+}
+
+#[tokio::test]
+async fn an_edit_and_a_delete_reach_the_outbox_rows_of_their_message_through_an_index() {
+    run(|db| async move {
+        // `app_scrub_outbox` (0022) runs once for every message row whose body or `deleted_at`
+        // changes. Its two statements as the trigger has them, with the message id where
+        // `NEW.id::text` is.
+        for (index, statement) in [
+            (
+                "outbox_message",
+                "UPDATE outbox SET payload = payload
+                 WHERE topic IN ('message.created', 'message.edited')
+                   AND payload #>> '{message,id}' = $1",
+            ),
+            (
+                "outbox_channel_last_message",
+                "UPDATE outbox SET payload = payload
+                 WHERE topic IN ('channel.created', 'channel.updated')
+                   AND payload #>> '{channel,last_message,id}' = $1",
+            ),
+        ] {
+            let plan = plan_of(&db, statement, "7b3f1c8e-2a4d-4c5b-9e6f-0d1a2b3c4d5e").await;
+            assert!(
+                plan.contains(index),
+                "the outbox rows of a message are found by reading every row:\n{plan}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_account_deletion_reaches_its_outbox_rows_through_an_index() {
+    run(|db| async move {
+        // `app_delete_account` (0056) deletes the person's member events, and the `users`
+        // trigger it sets off rewrites the group events that name them. For a person with an
+        // E2EE device both run after the function's `app_emit`, under the outbox lock that
+        // every post in the community takes. The three statements as 0056 has them, with the
+        // person where `v_user::text` and `v_uid` are.
+        for (index, statement) in [
+            (
+                "outbox_member",
+                "DELETE FROM outbox WHERE payload #>> '{member,user_id}' = $1",
+            ),
+            (
+                "outbox_topic",
+                "UPDATE outbox SET payload = payload
+                 WHERE topic = 'group.created'
+                   AND jsonb_typeof(payload -> 'group' -> 'members') = 'array'
+                   AND EXISTS (
+                       SELECT 1
+                       FROM jsonb_array_elements(payload -> 'group' -> 'members') AS elem
+                       WHERE elem ->> 'user_id' = $1
+                   )",
+            ),
+            (
+                "outbox_topic",
+                "UPDATE outbox SET payload = payload
+                 WHERE topic = 'group.member_added'
+                   AND jsonb_typeof(payload -> 'members') = 'array'
+                   AND EXISTS (
+                       SELECT 1
+                       FROM jsonb_array_elements(payload -> 'members') AS elem
+                       WHERE elem ->> 'user_id' = $1
+                   )",
+            ),
+        ] {
+            let plan = plan_of(&db, statement, "7b3f1c8e-2a4d-4c5b-9e6f-0d1a2b3c4d5e").await;
+            assert!(
+                plan.contains(index),
+                "the outbox rows of a deleted account are found by reading every row:\n{plan}"
+            );
+        }
     })
     .await;
 }
