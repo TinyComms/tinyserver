@@ -1,4 +1,4 @@
--- Rollback for 0064_typing_recipients.sql. Restores `app_typing_recipients` to its 0057
+-- Rollback for 0065_typing_recipients.sql. Restores `app_typing_recipients` to its 0057
 -- definition and removes the migration record. Nothing else was changed, so nothing else is
 -- undone. Run as the owner role, in one transaction, then start the previous build.
 
@@ -46,6 +46,6 @@ BEGIN
 END;
 $$;
 
-DELETE FROM _sqlx_migrations WHERE version = 64;
+DELETE FROM _sqlx_migrations WHERE version = 65;
 
 COMMIT;

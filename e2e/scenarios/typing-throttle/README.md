@@ -43,6 +43,6 @@ Privacy stays as documented: typing is not stored, the frame carries ids only, a
 allowed to send and receive one is decided exactly as before. `docs/calls.md` says what the
 rate is and who receives a frame.
 
-Migration `0064_typing_recipients.sql` replaces only the body of `app_typing_recipients`; no
+Migration `0065_typing_recipients.sql` replaces only the body of `app_typing_recipients`; no
 table changes. Its rollback restores the 0057 body:
-`crates/db/rollback/0064_typing_recipients.down.sql`.
+`crates/db/rollback/0065_typing_recipients.down.sql`.

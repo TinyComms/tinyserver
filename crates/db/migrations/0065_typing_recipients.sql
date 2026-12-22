@@ -15,10 +15,7 @@
 -- and the reachable members of a group. Only the body of this one function changes: no table,
 -- no column, no data, and nothing a client sees.
 --
--- The number: 0063 is left to the pull requests that carry one (#104, and the outbox indexes), so
--- this one takes 0064. It is checked again before this merges.
---
--- Rollback: crates/db/rollback/0064_typing_recipients.down.sql.
+-- Rollback: crates/db/rollback/0065_typing_recipients.down.sql.
 
 CREATE OR REPLACE FUNCTION app_typing_recipients(p_conversation uuid)
 RETURNS text[]
