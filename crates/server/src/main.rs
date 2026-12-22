@@ -133,7 +133,7 @@ async fn run(logs: log_policy::LogGuard) -> anyhow::Result<()> {
             serve().await?;
         }
         Command::Identities => identities().await?,
-        Command::Health => health()?,
+        Command::Health => health(std::env::var("BIND").ok().as_deref())?,
         Command::RelinkIdentity {
             user_id,
             subject,
@@ -379,21 +379,25 @@ fn join_code(origin: &str, token: &str) -> Option<String> {
 
 /// `tinyserver health`: `GET /health` on the socket `BIND` names, as the compose health check runs
 /// it inside the container. A server that binds every interface is asked on the loopback.
-fn health() -> anyhow::Result<()> {
-    let bind: SocketAddr = env_var("BIND")
-        .unwrap_or_else(|_| "127.0.0.1:8080".to_string())
-        .parse()
-        .context("BIND is not a socket address")?;
+fn health(bind: Option<&str>) -> anyhow::Result<()> {
+    let address = probe_target(bind).context("BIND is not a socket address")?;
+    match probe(address, Duration::from_secs(3))? {
+        200 => Ok(()),
+        status => bail!("GET /health on {address} answered {status}"),
+    }
+}
+
+/// Where the health check asks: the socket `BIND` names, or `127.0.0.1:8080` when it is unset,
+/// with every interface (`0.0.0.0`, `::`) replaced by the loopback of the same family, since only
+/// an address can be asked. `None` when `BIND` is not a socket address.
+fn probe_target(bind: Option<&str>) -> Option<SocketAddr> {
+    let bind: SocketAddr = bind.unwrap_or("127.0.0.1:8080").parse().ok()?;
     let ip = match bind.ip() {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED) => IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(Ipv6Addr::UNSPECIFIED) => IpAddr::V6(Ipv6Addr::LOCALHOST),
         set => set,
     };
-    let address = SocketAddr::new(ip, bind.port());
-    match probe(address, Duration::from_secs(3))? {
-        200 => Ok(()),
-        status => bail!("GET /health on {address} answered {status}"),
-    }
+    Some(SocketAddr::new(ip, bind.port()))
 }
 
 /// The status code of `GET /health` on `address`, or an error when nothing answers in `within`.
@@ -949,7 +953,37 @@ fn env_var(name: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{join_code, join_url, passkeys_refused, probe};
+    use super::{health, join_code, join_url, passkeys_refused, probe, probe_target};
+    use std::net::SocketAddr;
+    use std::thread::JoinHandle;
+
+    /// A listener on the loopback whose thread answers the first request with `answers[0]`, the
+    /// second with `answers[1]`, and so on. After an answer the connection stays open until the
+    /// probe closes it, as a server keeps it that does not read `Connection: close`.
+    fn listener_answering(answers: &'static [&'static [u8]]) -> (SocketAddr, JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("a listener on the loopback");
+        let address = listener.local_addr().expect("the listener's address");
+        let answered = std::thread::spawn(move || {
+            for answer in answers {
+                let (mut socket, _) = listener.accept().expect("the probe connects");
+                socket.write_all(answer).expect("answer the probe");
+                // Ends when the probe closes its side, which is the only end this connection has.
+                let _ = socket.read_to_end(&mut Vec::new());
+            }
+        });
+        (address, answered)
+    }
+
+    /// What a server answers `GET /health` with.
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+    /// A body that is not UTF-8, as a binary body is.
+    const OK_THEN_BYTES: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 2\r\n\r\n\xff\xfe";
+    /// A first line that goes on for longer than the health check reads.
+    const NO_LINE_BREAK: &[u8] = &[b'x'; 9000];
 
     #[test]
     fn an_ip_public_url_is_refused_with_what_to_use_instead() {
@@ -1026,5 +1060,95 @@ mod tests {
             let asked = answered.join().expect("the listener's thread ends");
             assert!(asked.starts_with("GET /health HTTP/1.1\r\n"), "{asked}");
         }
+    }
+
+    #[test]
+    fn the_health_check_asks_the_loopback_when_the_server_binds_every_interface() {
+        let socket = |text: &str| Some(text.parse::<SocketAddr>().expect("a socket address"));
+        // What deploy/compose.yml ships: every interface, port 8080.
+        assert_eq!(probe_target(Some("0.0.0.0:8080")), socket("127.0.0.1:8080"));
+        assert_eq!(probe_target(Some("[::]:8080")), socket("[::1]:8080"));
+        // One address stays the one named, port and all.
+        assert_eq!(
+            probe_target(Some("192.0.2.10:9000")),
+            socket("192.0.2.10:9000")
+        );
+        assert_eq!(probe_target(Some("[::1]:9000")), socket("[::1]:9000"));
+        // Unset, or empty as compose passes it, is the default the server listens on.
+        assert_eq!(probe_target(None), socket("127.0.0.1:8080"));
+        assert_eq!(probe_target(Some("")), socket("127.0.0.1:8080"));
+        // What is not a socket address is an error, not a guess.
+        assert_eq!(probe_target(Some("localhost:8080")), None);
+        assert_eq!(probe_target(Some("0.0.0.0")), None);
+    }
+
+    #[test]
+    fn the_health_check_passes_a_200_and_names_the_503() {
+        let (address, answered) = listener_answering(&[OK, UNAVAILABLE]);
+        // The server says it binds every interface, as BIND does in deploy/compose.yml.
+        let bind = format!("0.0.0.0:{}", address.port());
+        let checked = health(Some(&bind));
+        assert!(checked.is_ok(), "a 200 is healthy: {checked:?}");
+        assert_eq!(
+            health(Some(&bind))
+                .map_err(|error| format!("{error:#}"))
+                .err(),
+            Some(format!("GET /health on {address} answered 503")),
+            "a 503 is not healthy"
+        );
+        answered.join().expect("the listener's thread ends");
+    }
+
+    #[test]
+    fn the_health_check_does_not_wait_for_the_end_of_the_answer() {
+        use std::time::Duration;
+        // A server that keeps the connection open after its answer, for the next request.
+        let (address, answered) = listener_answering(&[OK]);
+        assert_eq!(
+            probe(address, Duration::from_secs(1)).map_err(|error| format!("{error:#}")),
+            Ok(200),
+            "the status line came, and is all the health check needs"
+        );
+        answered.join().expect("the listener's thread ends");
+    }
+
+    #[test]
+    fn the_health_check_reads_a_status_line_even_when_what_follows_is_not_utf8() {
+        use std::time::Duration;
+        let (address, answered) = listener_answering(&[OK_THEN_BYTES]);
+        assert_eq!(
+            probe(address, Duration::from_secs(1)).map_err(|error| format!("{error:#}")),
+            Ok(200),
+            "the status line is read, and nothing after it"
+        );
+        answered.join().expect("the listener's thread ends");
+    }
+
+    #[test]
+    fn the_health_check_gives_up_on_a_first_line_that_has_no_end() {
+        use std::time::Duration;
+        let (address, answered) = listener_answering(&[NO_LINE_BREAK]);
+        assert_eq!(
+            probe(address, Duration::from_secs(1)).map_err(|error| format!("{error:#}")),
+            Err(format!(
+                "GET /health on {address}: no line break in its first 8192 bytes"
+            )),
+            "a first line is read only up to a limit"
+        );
+        answered.join().expect("the listener's thread ends");
+    }
+
+    #[test]
+    fn the_health_check_gives_up_when_nothing_answers_in_the_time_allowed() {
+        use std::time::Duration;
+        // A port that takes the connection and never answers: nothing accepts on this listener.
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("a listener on the loopback");
+        let address = listener.local_addr().expect("the listener's address");
+        assert_eq!(
+            probe(address, Duration::from_secs(1)).map_err(|error| format!("{error:#}")),
+            Err(format!("GET /health on {address}: no answer in 1s")),
+            "a connection that is taken and not answered"
+        );
     }
 }
