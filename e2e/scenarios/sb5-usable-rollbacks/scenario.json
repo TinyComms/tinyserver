@@ -1,0 +1,10 @@
+{
+  "id": "sb5-usable-rollbacks",
+  "title": "The written rollbacks of 0045, 0049, 0050 and 0051 leave the schema their migrations found and remove their record, so the previous image starts; 0052 gets its transaction, and 0062 gets a script",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": ["isolated-postgres"],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "database integration against a real Postgres: the rollback scripts of crates/db/rollback, which no client can see; not released-client or native GUI certification",
+  "native_client_proof": "none: a rollback is not something a released client can drive. The owners have not ruled whether a scenario without one counts"
+}

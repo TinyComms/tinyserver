@@ -63,7 +63,8 @@
     flagged: 'This passkey was turned off because it looked copied. Use a recovery code.',
     slow_down: 'Too many tries. Wait a minute and try again.',
     busy: 'The server is busy. Try again in a moment.',
-    passkeys_off: 'This server now signs people in through its provider. Go back to Tiny and start again.'
+    passkeys_off: 'This server now signs people in through its provider. Go back to Tiny and start again.',
+    read_only: 'This server is read-only right now, so nobody can join. Try again later.'
   };
 
   function fail(error) {

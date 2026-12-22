@@ -134,7 +134,7 @@ A provider that supports OpenID Connect Back-Channel Logout 1.0 can end the sess
 ${TINYSERVER_PUBLIC_URL}/v1/auth/backchannel-logout
 ```
 
-The logout token is checked like an ID token: signature, issuer, audience, `iat`, the logout event, no `nonce`. A `sid` ends the sessions from that provider session; a `sub` ends that person's sessions from that provider; both together end the ones that match both. Their live sockets close at once. Sessions are audited as `session.logout`. Pocket ID supports this, by `sub` (it sends no `sid`); the setup script registers `http://tinyserver:8080/v1/auth/backchannel-logout`, inside the compose network. Signing out in tinyclient ends its own session, and "Sign out everywhere" ends all of them.
+The logout token is checked like an ID token: signature, issuer, audience, `iat`, the logout event, no `nonce`. A `sid` ends the sessions from that provider session; a `sub` ends that person's sessions from that provider; both together end the ones that match both. A token works once: its `jti` is kept, hashed, for as long as its `iat` can be inside that window, and a token posted again inside it is refused like a bad one. Their live sockets close at once. Sessions are audited as `session.logout`. Pocket ID supports this, by `sub` (it sends no `sid`); the setup script registers `http://tinyserver:8080/v1/auth/backchannel-logout`, inside the compose network. Signing out in tinyclient ends its own session, and "Sign out everywhere" ends all of them.
 
 ## Calls and the media port
 

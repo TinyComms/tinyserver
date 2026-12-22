@@ -1,0 +1,10 @@
+{
+  "id": "media-download-streamed",
+  "title": "GET /v1/media/{id} sends an attachment in pieces without holding it whole, and a slow file never stops the server's other work",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": ["server", "isolated-postgres"],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "API integration against a real Postgres and the real upload directory, not released-client certification",
+  "native_client_proof": "no released client can show it: an older client reads the same 200, headers and bytes as before; the API tests are the proof"
+}

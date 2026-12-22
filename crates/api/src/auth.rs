@@ -5,7 +5,8 @@
 //! which spends the pending sign-in, makes the code exchange, checks the ID token, and sends the
 //! browser on to tinyclient with a one-time code that lives 60 seconds. `token` trades that code
 //! and the client's verifier for a session. A provider ends sessions it started through
-//! `backchannel-logout`. Codes, tokens, and secrets are never logged.
+//! `backchannel-logout`, and each of its logout tokens works once. Codes, tokens, and secrets
+//! are never logged.
 //!
 //! When the provider makes accounts (Pocket ID) and the sign-in carries an invite, `start` sends
 //! the browser to `join` first, a page here that asks whether the person is new. Someone with an
@@ -31,6 +32,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::oidc::{Provider, SignIn};
+use crate::operator::Operator;
 
 pub fn routes(sign_in: SignIn) -> Router<PgPool> {
     Router::new()
@@ -418,6 +420,7 @@ async fn invite_unusable(pool: &PgPool, state: &str) -> Response {
 async fn callback(
     State(pool): State<PgPool>,
     Extension(sign_in): Extension<SignIn>,
+    Extension(operator): Extension<Operator>,
     query: Result<Query<CallbackQuery>, QueryRejection>,
 ) -> Response {
     let Ok(Query(query)) = query else {
@@ -494,14 +497,14 @@ async fn callback(
         Ok(mode) => mode,
         Err(_) => return back(Outcome::Error("failed")),
     };
-    let signed_in = match db::sign_in(
-        &pool,
-        &verified.profile,
-        pending.invite_hash.as_deref(),
-        verified.groups,
-    )
-    .await
-    {
+    // A suspended community signs members in and makes none: the invite and what the groups
+    // allow are left out, so someone who is not a member is turned away and nothing is written.
+    let (invite, groups) = if operator.writes_allowed().await {
+        (pending.invite_hash.as_deref(), verified.groups)
+    } else {
+        (None, db::Groups::default())
+    };
+    let signed_in = match db::sign_in(&pool, &verified.profile, invite, groups).await {
         Ok(signed_in) => signed_in,
         Err(AuthError::NotMember) => {
             tracing::info!(
@@ -640,7 +643,8 @@ async fn token(
 }
 
 /// OpenID Connect Back-Channel Logout 1.0. The provider posts a signed `logout_token`; the
-/// sessions it started for that `sid` or `sub` end. `200` with no body, else `400`.
+/// sessions it started for that `sid` or `sub` end. `200` with no body, else `400`. A token
+/// works once: posted again while its `iat` is inside the window, it is `400 invalid_request`.
 async fn backchannel_logout(
     State(pool): State<PgPool>,
     Extension(sign_in): Extension<SignIn>,
@@ -655,17 +659,23 @@ async fn backchannel_logout(
         tracing::warn!(%failure, "back-channel logout refused");
         AuthApiError::InvalidRequest
     })?;
-    let ended = db::end_provider_sessions(
+    let Some(ended) = db::end_provider_sessions_once(
         &pool,
         &logout.issuer,
         logout.subject.as_deref(),
         logout.sid.as_deref(),
+        &logout.jti,
+        logout.good_until(),
     )
     .await
     .map_err(|error| {
         tracing::warn!(%error, "back-channel logout not recorded");
         AuthApiError::Unavailable
-    })?;
+    })?
+    else {
+        tracing::warn!("back-channel logout refused: logout token already used");
+        return Err(AuthApiError::InvalidRequest);
+    };
     tracing::info!(issuer = %logout.issuer, ended, "back-channel logout");
     Ok(StatusCode::OK)
 }

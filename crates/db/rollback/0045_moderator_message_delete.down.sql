@@ -1,10 +1,9 @@
--- 0042 is staged by other pull requests; renumber to the next free number at rebase time.
---
 -- Undoes migrations/0045_moderator_message_delete.sql. Run as the owner role, in one
 -- transaction, then start the previous image. It strips the bit from every row that holds it,
 -- puts the masks and the function bodies back to their 0005, 0008, 0015, 0022 and 0039 shapes,
--- drops the column, and leaves the tombstones: a message a moderator removed stays removed, and
--- only the record of who removed it goes with the column.
+-- drops the column, and removes the migration's record, so the previous image's migration check
+-- passes. The tombstones stay: a message a moderator removed stays removed, and only the record
+-- of who removed it goes with the column.
 
 BEGIN;
 
@@ -14,6 +13,11 @@ BEGIN;
 UPDATE roles SET permissions = permissions & ~2097152;
 UPDATE room_overrides SET allow = allow & ~2097152, deny = deny & ~2097152;
 UPDATE channel_overrides SET allow = allow & ~2097152, deny = deny & ~2097152;
+
+-- The three updates have queued events for the deferred constraint triggers of 0021 on roles and
+-- channel_overrides. A table with pending trigger events cannot be altered, and the next
+-- statements alter these tables, so the events fire here. They would fire at COMMIT otherwise.
+SET CONSTRAINTS ALL IMMEDIATE;
 
 ALTER TABLE roles DROP CONSTRAINT roles_permissions_check;
 ALTER TABLE roles
@@ -36,8 +40,9 @@ ALTER TABLE channel_overrides
     ADD CONSTRAINT channel_overrides_deny_check
         CHECK (deny >= 0 AND deny & ~246399::bigint = 0);
 
--- 2. The function bodies, as 0015, 0005, 0008, 0022, 0039 and 0022 had them. The app_message_json
---    body is 0039's verbatim, epoch-line crampedness included.
+-- 2. The function bodies, as 0015 wrote the three permission functions, 0005 app_set_override,
+--    0008 app_set_channel_override, 0039 app_message_json and 0022 app_delete_message. The
+--    app_message_json body is 0039's verbatim, epoch-line crampedness included.
 
 CREATE OR REPLACE FUNCTION app_perms_of(p_user uuid)
 RETURNS bigint
@@ -341,5 +346,7 @@ $$;
 
 ALTER TABLE messages DROP CONSTRAINT messages_deleted_by_fkey;
 ALTER TABLE messages DROP COLUMN deleted_by;
+
+DELETE FROM _sqlx_migrations WHERE version = 45;
 
 COMMIT;

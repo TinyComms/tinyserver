@@ -11,6 +11,7 @@ How long each kind of data stays, what each deletion path removes, and what a de
 | Sessions | `TINYSERVER_SESSION_MAX_DAYS` from sign-in (default 30), or until revoked | Expired rows deleted by the sweep every 10 minutes | Yes, 1 to 365 days |
 | Pending sign-ins | 10 minutes | Sweep | No |
 | One-time sign-in codes | 60 seconds; deleted on the first try | Sweep, and the redeem | No |
+| Back-channel logout tokens the server acted on (`auth_logout_tokens`, `0063`): a hash per token, so that it works once | Until the token's `iat` has left the window | Sweep. Test: `the_sweep_deletes_expired_rows_and_keeps_accepted_invites` | No |
 | Invites, never accepted | Until `expires_at` (7 days by default; owners and `manage_server` may set none) | Sweep | Per invite |
 | Invites, accepted | Indefinitely (with who accepted) | Not swept | No |
 | Idempotency keys | 1 day | Sweep | No |

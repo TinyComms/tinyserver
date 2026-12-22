@@ -147,6 +147,23 @@ pub async fn call_access(
         .filter(|access| perm::has(access.permissions, perm::VIEW_CHANNEL)))
 }
 
+/// Whether the room is there at all, whatever `user_id` may do in it. `call_access` answers
+/// `None` for a room that exists and a member who cannot see it; this answers `true`.
+pub async fn room_present(pool: &PgPool, user_id: &str, room_id: &str) -> Result<bool, DbError> {
+    let Ok(room_id) = uuid(room_id) else {
+        return Ok(false);
+    };
+    // `app_call_access` reads as the server: a row for a room that exists, whatever the
+    // person's permissions in it are.
+    let found =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM app_call_access($1::uuid, $2::uuid))")
+            .bind(&room_id)
+            .bind(user_id)
+            .fetch_one(pool)
+            .await?;
+    Ok(found)
+}
+
 /// Each person's permissions in a room, for people already in its call.
 pub async fn room_permissions(
     pool: &PgPool,

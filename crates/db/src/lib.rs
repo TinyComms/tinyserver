@@ -36,10 +36,10 @@ pub use account::{
     close_all_sessions, delete_account, delete_avatar, get_avatar, rename_me, set_avatar,
 };
 pub use auth::{
-    claim_signup, end_provider_sessions, invited_pending, issue_code, list_identities,
-    pkce_challenge_shaped, pkce_verifier_shaped, redeem_code, release_signup, relink_identity,
-    s256, save_pending, sign_in, take_pending, AuthError, GrantReason, Groups, Pending,
-    PendingLogin, Profile, ProviderLeg, Relinked, SignedIn, SignupClaim,
+    claim_signup, end_provider_sessions, end_provider_sessions_once, invited_pending, issue_code,
+    list_identities, pkce_challenge_shaped, pkce_verifier_shaped, redeem_code, release_signup,
+    relink_identity, s256, save_pending, sign_in, take_pending, AuthError, GrantReason, Groups,
+    Pending, PendingLogin, Profile, ProviderLeg, Relinked, SignedIn, SignupClaim,
 };
 pub use bootstrap::{bootstrap, owner_exists, owner_invite, Bootstrap};
 pub use bot::{authenticate_bot, create_bot, list_bots, revoke_bot, Bot, BotIssued, BotSession};
@@ -95,7 +95,7 @@ pub use messages::{
 pub use migrate::migrate;
 pub use moderation::{
     ban, call_access, end_share, kick_from_call, list_bans, moderate_call, move_in_call,
-    room_permissions, touch_seen, unban, Ban, CallAccess,
+    room_permissions, room_present, touch_seen, unban, Ban, CallAccess,
 };
 pub use operator::{
     clean_notice, held_reports, operator_state, set_legal_hold, set_operator_mode, Mode,

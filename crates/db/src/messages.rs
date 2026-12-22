@@ -210,11 +210,13 @@ pub struct NewAttachment {
     pub duration: Option<i32>,
 }
 
-/// A file the caller is allowed to read.
+/// A file the caller is allowed to read: open, with its length in bytes. The handler streams it,
+/// so no buffer holds the whole file.
 pub struct AttachmentFile {
     pub name: String,
     pub mime: String,
-    pub bytes: Vec<u8>,
+    pub file: tokio::fs::File,
+    pub len: u64,
 }
 
 struct Prepared {
@@ -1038,7 +1040,7 @@ pub async fn save_attachment(
         return Err(MessageError::Invalid);
     };
     let id = id.to_string();
-    if let Err(error) = write_upload(&id, bytes) {
+    if let Err(error) = write_upload(&id, bytes).await {
         abort_upload(tx, &id).await;
         return Err(error);
     }
@@ -1085,7 +1087,7 @@ pub async fn save_sealed_attachment(
         return Err(MessageError::Invalid);
     };
     let id = id.to_string();
-    if let Err(error) = write_upload(&id, bytes) {
+    if let Err(error) = write_upload(&id, bytes).await {
         abort_upload(tx, &id).await;
         return Err(error);
     }
@@ -1096,6 +1098,8 @@ pub async fn save_sealed_attachment(
     Ok(row)
 }
 
+/// Who may read `id`, then its file: opened and not read, off the request worker. The handler
+/// reads it in pieces, so a download never holds more than one of them.
 pub async fn open_attachment(
     pool: &PgPool,
     caller: &Caller,
@@ -1110,8 +1114,20 @@ pub async fn open_attachment(
             .map_err(message_sql)?;
     tx.commit().await.map_err(message_sql)?;
     let path = file_path(id)?;
-    let bytes = std::fs::read(&path).map_err(|_| MessageError::NotFound)?;
-    Ok(AttachmentFile { name, mime, bytes })
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|_| MessageError::NotFound)?;
+    let len = file
+        .metadata()
+        .await
+        .map_err(|_| MessageError::NotFound)?
+        .len();
+    Ok(AttachmentFile {
+        name,
+        mime,
+        file,
+        len,
+    })
 }
 
 /// Attachment ids nobody linked within an hour. The rows are already gone.
@@ -1408,13 +1424,16 @@ fn file_path(id: &str) -> Result<PathBuf, MessageError> {
     Ok(PathBuf::from(upload_dir()).join(id))
 }
 
-pub(crate) fn write_upload(id: &str, bytes: &[u8]) -> Result<(), MessageError> {
+/// Written once to its final path, off the request worker.
+pub(crate) async fn write_upload(id: &str, bytes: &[u8]) -> Result<(), MessageError> {
     let path = file_path(id)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(MessageError::Store)?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(MessageError::Store)?;
     }
-    if let Err(error) = std::fs::write(&path, bytes) {
-        let _ = std::fs::remove_file(&path);
+    if let Err(error) = tokio::fs::write(&path, bytes).await {
+        let _ = tokio::fs::remove_file(&path).await;
         return Err(MessageError::Store(error));
     }
     Ok(())
