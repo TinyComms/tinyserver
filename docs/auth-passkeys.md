@@ -213,6 +213,7 @@ Tested (`crates/api/tests/passkey.rs`, `crates/db/src/passkey.rs`, `crates/api/s
 
 - sign-up with an invite, and the account, role, identity and absence of email it makes; sign-in with no username; a challenge working once; a ceremony begun for one sign-in refused for another
 - a registration made for another origin refused, and nothing created; an invite that is used up or missing refused, and nothing spent
+- under a read-only suspension (`tinyserver operator suspend --read-only`): sign-up with an invite is `503 read_only` and makes nothing, the invite unspent; a member still signs in; a kicked person's passkey sign-in carrying an invite is turned away with `not_member` until the community is resumed (`a_read_only_suspension_lets_a_member_sign_in_but_nobody_sign_up`, `a_read_only_suspension_signs_no_kicked_person_in_with_an_invite`)
 - a counter that goes back flags the passkey and it stays refused; another account's passkey with a borrowed user handle refused
 - recovery codes: stored as hashes only, case and dashes ignored, single use, two tries letting one in, a new set replacing the old
 - the last passkey kept unless a recovery code remains; an old session refused for removing, replacing codes and making a link, and still refused after the same person signs in again elsewhere

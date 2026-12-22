@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use tokio::sync::OnceCell;
 
 use crate::messages::{lift, member, signed, Error};
+use crate::operator::Operator;
 use mls::{Refused, Signer};
 
 /// A request that changes state: how many a person may make at once, and how often they get
@@ -528,7 +529,6 @@ async fn key_package_count(
         .map_err(lift)
 }
 
-/// Signs every proposal of the group that is due. The members read them from the log.
 /// The MLS group id the conversation uses, and whether a ciphertext must name the conversation.
 async fn mls_of(
     pool: &PgPool,
@@ -543,13 +543,21 @@ async fn mls_of(
     Ok((group, target.audience_groups))
 }
 
+/// Signs every proposal of the group that is due, and stores it; the members read them from the
+/// log. While the community is suspended the server signs nothing: the members read what is
+/// already stored, and what is due is signed by the first read after a resume. Nothing runs
+/// before that check, because taking the proposals already writes.
 async fn issue(
     pool: &PgPool,
     server: &Server,
+    operator: &Operator,
     caller: &Caller,
     conversation: &str,
     generation: Option<u64>,
 ) -> Result<(), Error> {
+    if !operator.writes_allowed().await {
+        return Ok(());
+    }
     let signer = server.signer(pool).await?;
     db::issue_proposals_at(
         pool,
@@ -612,6 +620,7 @@ struct GenerationQuery {
 async fn conversation(
     State(pool): State<PgPool>,
     Extension(server): Extension<Arc<Server>>,
+    Extension(operator): Extension<Operator>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<GenerationQuery>,
@@ -625,7 +634,7 @@ async fn conversation(
         if info.get("e2ee").and_then(Value::as_bool) != Some(true) {
             return Ok(info);
         }
-        issue(&pool, &server, &caller, &id, query.generation).await?;
+        issue(&pool, &server, &operator, &caller, &id, query.generation).await?;
         let mut info = db::group_info_at(&pool, &caller, &id, query.generation)
             .await
             .map_err(lift)?;
@@ -654,6 +663,7 @@ struct GroupBody {
 async fn create_group(
     State(pool): State<PgPool>,
     Extension(server): Extension<Arc<Server>>,
+    Extension(operator): Extension<Operator>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<GroupBody>,
@@ -685,7 +695,7 @@ async fn create_group(
         let info = db::group_info_at(&pool, &caller, &id, body.generation)
             .await
             .map_err(lift)?;
-        issue(&pool, &server, &caller, &id, body.generation).await?;
+        issue(&pool, &server, &operator, &caller, &id, body.generation).await?;
         Ok(info.get("epoch").cloned().unwrap_or(json!(0)))
     }
     .await;
@@ -812,6 +822,7 @@ struct HandshakeQuery {
 async fn handshake(
     State(pool): State<PgPool>,
     Extension(server): Extension<Arc<Server>>,
+    Extension(operator): Extension<Operator>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<HandshakeQuery>,
@@ -848,7 +859,7 @@ async fn handshake(
                 .ok_or(Error::GenerationChanged)?
         };
         if current["generation"].as_u64() == Some(query.generation.unwrap_or(0)) {
-            issue(&pool, &server, &caller, &id, query.generation).await?;
+            issue(&pool, &server, &operator, &caller, &id, query.generation).await?;
         }
         let rows = db::handshake_after_at(
             &pool,

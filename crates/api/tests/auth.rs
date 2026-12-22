@@ -901,6 +901,143 @@ async fn admin_groups_alone_do_not_open_the_door() {
 }
 
 #[tokio::test]
+async fn a_read_only_suspension_signs_members_in_but_lets_nobody_join_with_an_invite() {
+    run(|db| async move {
+        // The operator's suspension is read again on every request, so a test sees it at once.
+        std::env::set_var("TINYSERVER_OPERATOR_REFRESH_MS", "0");
+        let owner = first_owner(&db).await;
+        let provider = Provider::start().await;
+        let app = api::router(db.runtime.clone(), Some(provider.sign_in().await));
+        // No suspension: an invite lets a person in.
+        let ada = sign_in(
+            &app,
+            &provider,
+            json!({"invite": invite(&db, &owner, "member").await}),
+            Person::new("ada"),
+        )
+        .await;
+        assert_eq!(ada["role"], "member");
+        let before = users(&db).await;
+
+        db::set_operator_mode(&db.owner, db::Mode::ReadOnly, Some("held"))
+            .await
+            .expect("suspend");
+        // A member who comes with an invite signs in as before.
+        let again = sign_in(
+            &app,
+            &provider,
+            json!({"invite": invite(&db, &owner, "member").await}),
+            Person::new("ada"),
+        )
+        .await;
+        assert_eq!(again["user_id"], ada["user_id"]);
+        assert_eq!(again["role"], "member");
+        // Somebody new with an invite is turned away, and nothing is written for them.
+        let held = invite(&db, &owner, "member").await;
+        let back = through_provider(
+            &app,
+            &provider,
+            &Client::new(),
+            json!({"invite": held}),
+            Person::new("newcomer"),
+            Tamper::default(),
+        )
+        .await;
+        assert_eq!(
+            back.get("error").map(String::as_str),
+            Some("not_member"),
+            "{back:?}"
+        );
+        assert!(!back.contains_key("code"), "{back:?}");
+        assert_eq!(users(&db).await, before);
+        assert!(
+            db::invite_usable(&db.runtime, &common::invite_hash(&held))
+                .await
+                .expect("invite"),
+            "the invite was spent"
+        );
+
+        // Resumed: the same invite lets them in.
+        db::set_operator_mode(&db.owner, db::Mode::Normal, None)
+            .await
+            .expect("resume");
+        let joined = sign_in(
+            &app,
+            &provider,
+            json!({"invite": held}),
+            Person::new("newcomer"),
+        )
+        .await;
+        assert_eq!(joined["role"], "member");
+        assert_eq!(users(&db).await, before + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_only_suspension_lets_nobody_in_by_the_providers_groups_and_lifts_nobody() {
+    run(|db| async move {
+        std::env::set_var("TINYSERVER_OPERATOR_REFRESH_MS", "0");
+        let provider = Provider::start().await;
+        let mut config = provider.provider_config("default");
+        config.member_groups = vec!["chat".into()];
+        config.admin_groups = vec!["staff".into()];
+        let sign_in = api::SignIn::discover(oidc::config(vec![config]))
+            .await
+            .expect("discover");
+        let app = api::router(db.runtime.clone(), Some(sign_in));
+        // No suspension: a joining group lets a person in.
+        let chatter = sign_in_as(&app, &provider, Person::new("chatter").groups(&["chat"])).await;
+        assert_eq!(chatter["role"], "member");
+        let before = users(&db).await;
+
+        db::set_operator_mode(&db.owner, db::Mode::ReadOnly, Some("held"))
+            .await
+            .expect("suspend");
+        let back = through_provider(
+            &app,
+            &provider,
+            &Client::new(),
+            json!({}),
+            Person::new("newcomer").groups(&["chat"]),
+            Tamper::default(),
+        )
+        .await;
+        assert_eq!(
+            back.get("error").map(String::as_str),
+            Some("not_member"),
+            "{back:?}"
+        );
+        assert_eq!(users(&db).await, before);
+        // A member signs in, and is not lifted to admin while the community is suspended.
+        let kept = sign_in_as(
+            &app,
+            &provider,
+            Person::new("chatter").groups(&["chat", "staff"]),
+        )
+        .await;
+        assert_eq!(kept["user_id"], chatter["user_id"]);
+        assert_eq!(kept["role"], "member", "nothing is written to lift them");
+
+        // Resumed: both happen on the next sign-in.
+        db::set_operator_mode(&db.owner, db::Mode::Normal, None)
+            .await
+            .expect("resume");
+        let lifted = sign_in_as(
+            &app,
+            &provider,
+            Person::new("chatter").groups(&["chat", "staff"]),
+        )
+        .await;
+        assert_eq!(lifted["role"], "admin");
+        let joined = sign_in_as(&app, &provider, Person::new("newcomer").groups(&["chat"])).await;
+        assert_eq!(joined["role"], "member");
+        assert_eq!(users(&db).await, before + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn back_channel_logout_ends_the_sessions_the_provider_names() {
     run(|db| async move {
         let owner = first_owner(&db).await;
@@ -1460,6 +1597,63 @@ async fn someone_new_with_an_invite_gets_one_single_use_signup_link_and_joins() 
         let (status, _, _) = post_join(&app, &state, &common::fresh_address()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(pocket.asked().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_only_suspension_makes_no_sign_up_link_for_an_invite() {
+    run(|db| async move {
+        // The operator's suspension is read again on every request, so a test sees it at once.
+        std::env::set_var("TINYSERVER_OPERATOR_REFRESH_MS", "0");
+        let owner = first_owner(&db).await;
+        let provider = Provider::start().await;
+        let pocket = PocketId::start().await;
+        let app = api::router(
+            db.runtime.clone(),
+            Some(account_making(&provider, &pocket, &[]).await),
+        );
+        let invite = invite(&db, &owner, "member").await;
+        let client = Client::new();
+        // tinyclient opens the join page, which is still a read.
+        let opened = start(&app, &client, json!({"invite": invite})).await;
+        let state = join_state(&opened).expect("start sends the browser to the join page");
+        let before = users(&db).await;
+
+        db::set_operator_mode(&db.owner, db::Mode::ReadOnly, Some("held"))
+            .await
+            .expect("suspend");
+        let (status, _, body) = post_join(&app, &state, &common::fresh_address()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let refused: Value = serde_json::from_str(&body).expect("the gate answers in JSON");
+        assert_eq!(
+            refused,
+            json!({"error": "read_only", "mode": "read_only", "notice": "held"})
+        );
+        assert!(pocket.asked().is_empty(), "a sign-up link was made");
+        assert_eq!(users(&db).await, before);
+
+        // Resumed: the same form makes the link, and the person joins with it.
+        db::set_operator_mode(&db.owner, db::Mode::Normal, None)
+            .await
+            .expect("resume");
+        let (status, headers, made) = post_join(&app, &state, &common::fresh_address()).await;
+        html_page(status, &headers);
+        assert!(made.contains("Make my account"), "{made}");
+        assert_eq!(pocket.asked().len(), 1);
+        let (code, provider_state) = provider.authorize(
+            &link(&made, "Continue"),
+            Person::new("newcomer"),
+            Tamper::default(),
+        );
+        assert_eq!(provider_state, state);
+        let (status, headers, _) = callback(&app, &code, &provider_state).await;
+        let back = back_at_client(status, &headers);
+        assert_eq!(back["state"], client.state);
+        let (status, body) = token(&app, &back["code"], &client.verifier).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["role"], "member");
+        assert_eq!(users(&db).await, before + 1);
     })
     .await;
 }
