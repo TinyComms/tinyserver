@@ -214,7 +214,7 @@ Error codes:
 | `joined_elsewhere` | The same person joined another room |
 | `disconnected` | The socket holding the seat closed, the same session opened no new socket, and none of the person's sockets joined again within 10 s |
 | `room_deleted` | The room was deleted |
-| `removed` | The person was removed from the community |
+| `removed` | The person was removed from the community, or the room read after their `call.join` found they may no longer see its room. The call goes on for everyone else |
 | `session_ended` | The socket that joined closed with `4001 session_ended` |
 | `kicked` | Someone with disconnect_members sent `call.kick` |
 | `moved` | Someone with move_members moved them, and they joined the other room |
@@ -398,7 +398,7 @@ The API decides. The SFU trusts a join that reaches it. On `call.join`:
 6. Caps, before the SFU join, because that join replaces this person's media in any room. The room allows its `user_limit` when that is 1 to 99, otherwise `TINYSERVER_CALL_ROOM_MAX` (default 12), and never more than that server cap. One more is `room_full`. People in calls on the server, default 32 (`TINYSERVER_CALL_SERVER_MAX`), one more is `server_full`. Someone already in a call does not count a second time. Rejoining the room they are already in does not re-check the cap. A `call.move` ticket lets them pass that room's `user_limit` for 30 s and still stops at the server room cap. Shutting down is `unavailable`.
 7. With media, the SFU accepts the offer. `bad_sdp` or `share_taken` takes no seat. A full SFU command queue is `media_unavailable` (see the SFU command section).
 8. The seat is taken. If they were in another room, that call ends as `joined_elsewhere`, or as `moved` when the ticket was for this room. Joining the room they are already in sends no `call.joined` or `call.left`. The seat moves to this socket and, with media, to the new call id. The SFU drops the old participant and does not emit `Left`. If `e2ee` changed, everyone gets `call.state`. A camera or share that the new answer turns on or off is `call.state` as well.
-9. The room is read again. A delete that committed in between ends the seat with `room_deleted` and the join returns `not_found`. A seat refused after the SFU join drops that participant.
+9. The room is read again, first as the caller may see it and then, if they may not, as it is. A delete that committed in between ends the seat with `room_deleted` and the join returns `not_found`. A room that is still there but that the caller may no longer see, because an override or a role changed, they were removed, or their account is gone, ends only the caller's own seat, with `removed`: everyone else stays, and the join returns `not_found`. A seat refused after the SFU join drops that participant.
 
 `call.leave` with no seat is `ok` and still spends the join and leave allowance. A `call.offer` from someone outside a media call spends the offer allowance and returns `not_found`.
 

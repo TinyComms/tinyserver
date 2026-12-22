@@ -1644,6 +1644,71 @@ async fn losing_sight_of_a_room_while_joining_ends_only_the_joiners_seat() {
     .await;
 }
 
+/// The other half of the read after the seat: a room that is really gone ends its call.
+#[tokio::test]
+async fn a_room_deleted_while_its_joiners_room_check_is_held_ends_as_room_deleted() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let (a, a_token) = join(&db, &owner, "a@tinyserver.test", "member").await;
+        let (c, c_token) = join(&db, &owner, "c@tinyserver.test", "member").await;
+        let lobby = room(&db, &owner, "Lobby").await;
+        let server = serve(&db, Limits::default()).await;
+        let token = owner_token(&db).await;
+        let (mut owner_ws, _) = connect(&server, &token, None).await;
+        let (mut a_ws, _) = connect(&server, &a_token, None).await;
+        let (mut c_ws, _) = connect(&server, &c_token, None).await;
+        sit(&mut a_ws, &lobby.id, &a.user_id).await;
+        assert_eq!(durable(&mut owner_ws).await, joined(&lobby.id, &a.user_id));
+        assert_eq!(
+            until(&mut c_ws, "call.joined").await,
+            joined(&lobby.id, &a.user_id)
+        );
+
+        // The room is deleted while c's room check is held. The check does not see that; the
+        // read after the seat does.
+        let mut gate = held_join(
+            &db,
+            &mut c_ws,
+            json!({"type": "call.join", "ref": "j", "room_id": lobby.id}),
+        )
+        .await;
+        sqlx::query("DELETE FROM rooms WHERE id = $1::uuid")
+            .bind(&lobby.id)
+            .execute(&mut *gate)
+            .await
+            .expect("delete the room");
+        gate.commit().await.expect("open the gate");
+
+        let reply = loop {
+            let value = durable(&mut c_ws).await;
+            if matches!(value["type"].as_str(), Some("ok" | "error")) {
+                break value;
+            }
+        };
+        assert_eq!(
+            reply,
+            json!({"type": "error", "ref": "j", "code": "not_found"})
+        );
+        let seated = tokio::time::timeout(WAIT, until(&mut c_ws, "call.joined")).await;
+        assert_eq!(
+            seated.expect("c took a seat"),
+            joined(&lobby.id, &c.user_id)
+        );
+        // Both seats end, a's along with c's, and only because the room is gone.
+        let mut ended = Vec::new();
+        for _ in 0..2 {
+            let frame = until(&mut owner_ws, "call.left").await;
+            assert_eq!(frame["reason"], "room_deleted", "{frame}");
+            ended.push(frame["user_id"].as_str().expect("user").to_string());
+        }
+        ended.sort();
+        assert_eq!(ended, vec![a.user_id.clone(), c.user_id.clone()]);
+        let (_, ready) = connect(&server, &token, None).await;
+        assert_eq!(ready["calls"], json!([]));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_timeout_and_a_ban_end_calls_and_a_ban_closes_sockets() {
     run(|db| async move {
