@@ -560,6 +560,203 @@ async fn a_private_channels_events_reach_only_members_who_can_view_it() {
     .await;
 }
 
+/// Counts calls of `app_channel_perms_of`. Postgres's own function statistics tell how often a
+/// function ran only to a superuser (`track_functions`), and the tests run as the owner and the
+/// runtime role. So the function is counted where the other functions name it: the owner
+/// renames it and puts a wrapper with its name and attributes in its place, which counts a
+/// call on a sequence and hands over to the renamed function. Only this test's database sees
+/// that. A session that parsed the name before keeps calling the renamed function, so a session
+/// that is to be measured connects after this.
+async fn count_the_permission_function(owner: &sqlx::PgPool) {
+    for statement in [
+        "ALTER FUNCTION public.app_channel_perms_of(uuid, uuid) RENAME TO app_channel_perms_of_uncounted",
+        "CREATE SEQUENCE app_channel_perms_of_calls",
+        "CREATE FUNCTION app_channel_perms_of(p_channel uuid, p_user uuid)
+         RETURNS bigint
+         LANGUAGE plpgsql
+         STABLE
+         SECURITY DEFINER
+         SET search_path = public
+         AS $$
+         BEGIN
+             PERFORM nextval('app_channel_perms_of_calls');
+             RETURN app_channel_perms_of_uncounted(p_channel, p_user);
+         END;
+         $$",
+    ] {
+        sqlx::query(statement).execute(owner).await.expect("count the permission function");
+    }
+}
+
+/// How often the wrapper has been called so far.
+async fn permission_lookups(owner: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar("SELECT last_value FROM app_channel_perms_of_calls")
+        .fetch_one(owner)
+        .await
+        .expect("how often the permission function ran")
+}
+/// Who sees a typing frame is decided as before: every other member in a channel everyone can
+/// view, the members who can view a restricted channel, the other person in a direct. What
+/// must change is the cost (issue #99, SF-6): a frame in a channel everyone can view evaluated
+/// the channel permission function once per member of the community. The calls are counted as
+/// `count_the_permission_function` says. A frame is measured with seven members and again with
+/// forty: the 34 more must not cost a lookup each.
+#[tokio::test]
+async fn a_typing_frame_in_a_channel_everyone_can_view_costs_no_permission_lookup_per_member() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let owner_token = session(&db, &owner.user_id).await;
+        let mut members = Vec::new();
+        for n in 0..6 {
+            members.push(join(&db, &owner, &format!("member{n}@tinyserver.test"), "member").await);
+        }
+        let (typer, _) = &members[0];
+        let app = api::router(db.runtime.clone(), None);
+
+        // A channel everyone can view, and one only the owner and the role Crew can.
+        let (_, roles) = Call::new(Method::GET, "/v1/roles")
+            .token(&owner_token)
+            .send(&app)
+            .await;
+        let everyone = roles
+            .as_array()
+            .expect("roles")
+            .iter()
+            .find(|role| role["name"] == "@everyone")
+            .and_then(|role| role["id"].as_str())
+            .expect("@everyone")
+            .to_string();
+        let (status, crew) = Call::new(Method::POST, "/v1/roles")
+            .token(&owner_token)
+            .json(json!({"name": "Crew", "permissions": 0, "color": "#22c55e"}))
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{crew}");
+        let crew = crew["id"].as_str().expect("crew id").to_string();
+        let (status, given) =
+            Call::new(Method::PUT, &format!("/v1/members/{}/roles", typer.user_id))
+                .token(&owner_token)
+                .json(json!({ "role_ids": [crew] }))
+                .send(&app)
+                .await;
+        assert_eq!(status, StatusCode::OK, "{given}");
+        let mut channels = Vec::new();
+        for name in ["square", "staff"] {
+            let (status, channel) = Call::new(Method::POST, "/v1/channels")
+                .token(&owner_token)
+                .json(json!({ "name": name }))
+                .send(&app)
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{channel}");
+            channels.push(channel["id"].as_str().expect("channel id").to_string());
+        }
+        let (square, staff) = (channels[0].clone(), channels[1].clone());
+        for (role, allow, deny) in [(&everyone, 0, 1), (&crew, 1, 0)] {
+            let (status, put) = Call::new(
+                Method::PUT,
+                &format!("/v1/channels/{staff}/overrides/{role}"),
+            )
+            .token(&owner_token)
+            .json(json!({"allow": allow, "deny": deny}))
+            .send(&app)
+            .await;
+            assert_eq!(status, StatusCode::OK, "{put}");
+        }
+
+        // The permission function is counted from here on, and the frame is made on one
+        // connection of the runtime role, as the socket's would be.
+        count_the_permission_function(&db.owner).await;
+        let tracked = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(db.runtime.connect_options().as_ref().clone())
+            .await
+            .expect("one runtime connection");
+        let before = permission_lookups(&db.owner).await;
+        let mut public = db::typing_recipients(&tracked, typer, &square)
+            .await
+            .expect("typing recipients");
+        let few = permission_lookups(&db.owner).await - before;
+
+        // The audience is the same set as before in each kind of conversation.
+        let mut others: Vec<String> = std::iter::once(owner.user_id.clone())
+            .chain(
+                members[1..]
+                    .iter()
+                    .map(|(caller, _)| caller.user_id.clone()),
+            )
+            .collect();
+        others.sort();
+        public.sort();
+        assert_eq!(public, others);
+
+        let mut viewers = db::typing_recipients(&tracked, &owner, &staff)
+            .await
+            .expect("typing recipients in the restricted channel");
+        viewers.sort();
+        assert_eq!(viewers, vec![members[0].0.user_id.clone()]);
+        let barred = db::typing_recipients(&tracked, &members[1].0, &staff).await;
+        assert!(
+            matches!(barred, Err(db::MessageError::NotFound)),
+            "{barred:?}"
+        );
+
+        let (direct, _) = db::open_direct(&db.runtime, typer, &members[1].0.user_id, false)
+            .await
+            .expect("direct");
+        let peer =
+            db::typing_recipients(&tracked, typer, direct["id"].as_str().expect("direct id"))
+                .await
+                .expect("typing recipients in the direct");
+        assert_eq!(peer, vec![members[1].0.user_id.clone()]);
+
+        // The same frame with forty members: what it costs must not grow with the community.
+        for n in 6..40 {
+            join(&db, &owner, &format!("member{n}@tinyserver.test"), "member").await;
+        }
+        let before = permission_lookups(&db.owner).await;
+        db::typing_recipients(&tracked, typer, &square)
+            .await
+            .expect("typing recipients with forty members");
+        let many = permission_lookups(&db.owner).await - before;
+
+        // The counter counts: one call made by hand is one more.
+        let before = permission_lookups(&db.owner).await;
+        sqlx::query("SELECT public.app_channel_perms_of($1::uuid, $2::uuid)")
+            .bind(&square)
+            .bind(&typer.user_id)
+            .execute(&db.owner)
+            .await
+            .expect("one call by hand");
+        assert_eq!(permission_lookups(&db.owner).await - before, 1, "the counter does not count");
+        // What the 34 more members cost. The sender's own checks cost one to three calls, and
+        // not the same number each time (on the base server seven and forty-two were measured,
+        // where the members' own are six and thirty-nine), so a handful is that. On the base
+        // server the 34 members cost 35.
+        let grown = many - few;
+        assert!(
+            grown <= 5,
+            "with seven members a frame evaluated the channel permission function {few} times, with forty {many}: one per member"
+        );
+
+        // The counter sits on the measured path: in the restricted channel a frame still costs
+        // a lookup per member, with the same forty.
+        let before = permission_lookups(&db.owner).await;
+        db::typing_recipients(&tracked, typer, &staff)
+            .await
+            .expect("typing recipients with forty members in the restricted channel");
+        let restricted = permission_lookups(&db.owner).await - before;
+        eprintln!(
+            "a typing frame costs {few} permission lookups with seven members, {many} with forty, \
+             and {restricted} with forty in a restricted channel"
+        );
+        assert!(
+            restricted >= 30,
+            "a frame in a restricted channel costs a lookup per member; with forty it cost {restricted}, so the counter is not counting"
+        );
+    })
+    .await;
+}
+
 /// A channel read tells the reader's own sockets, so their other devices clear the count,
 /// and nobody else hears it. A second read of the same message emits nothing.
 #[tokio::test]

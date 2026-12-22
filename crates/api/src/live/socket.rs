@@ -303,6 +303,7 @@ async fn serve(
     let mut rekeys = Moves::new(limits.e2ee_rekey_burst, limits.e2ee_rekey_every);
     let mut rings = Moves::new(RING_BURST, RING_EVERY);
     let mut presence_sets = Moves::new(limits.presence_burst, limits.presence_every);
+    let mut typings = Moves::new(limits.typing_burst, limits.typing_every);
     let mut asking = Asking {
         conn,
         bucket: &mut bucket,
@@ -312,6 +313,7 @@ async fn serve(
         rekeys: &mut rekeys,
         rings: &mut rings,
         presence: &mut presence_sets,
+        typing: &mut typings,
     };
     let mut proving = Vec::new();
 
@@ -472,6 +474,8 @@ struct Asking<'a> {
     rings: &'a mut Moves,
     /// `presence.set`. Its own small rate.
     presence: &'a mut Moves,
+    /// `typing`. Each frame is a database round trip and a fan-out to a conversation.
+    typing: &'a mut Moves,
 }
 
 async fn receive(
@@ -614,7 +618,7 @@ async fn receive(
             incoming.video.as_ref().and_then(serde_json::Value::as_str),
         ),
         "call.watch" => call_watch(hub, me, asking, incoming.video.as_ref()).await,
-        "typing" => typing(hub, me, incoming.conversation_id.as_deref()).await,
+        "typing" => typing(hub, me, asking, incoming.conversation_id.as_deref()).await,
         "presence.set" => presence_set(hub, me, asking, &incoming),
         _ => Err("unknown_type"),
     };
@@ -665,11 +669,21 @@ fn note_refusal(me: &Me, conn: u64, kind: &str, call_id: Option<&str>, code: &'s
     }
 }
 
-/// Relays typing to the other people in the conversation. The frame is not stored.
-async fn typing(hub: &Hub, me: &Me, conversation_id: Option<&str>) -> Answer {
+/// Relays typing to the other people in the conversation. The frame is not stored. Each one
+/// is a database round trip and a fan-out, so `typing` has a rate of its own: a released
+/// client sends one every 8 s at most and never meets it.
+async fn typing(
+    hub: &Hub,
+    me: &Me,
+    asking: &mut Asking<'_>,
+    conversation_id: Option<&str>,
+) -> Answer {
     let Some(conversation_id) = conversation_id else {
         return Err("bad_frame");
     };
+    if !asking.typing.take() {
+        return Err("slow_down");
+    }
     match db::typing_recipients(&hub.pool, &me.caller(), conversation_id).await {
         Ok(ids) => {
             let frame = serde_json::json!({

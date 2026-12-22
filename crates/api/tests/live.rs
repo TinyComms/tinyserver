@@ -502,6 +502,85 @@ async fn a_member_sets_a_state_and_a_text_and_the_other_sockets_hear_it() {
     .await;
 }
 
+/// `typing` has a rate of its own. Every frame costs a database round trip and a fan-out to the
+/// conversation, so the 20 a second that every client frame shares is too many (issue #99,
+/// SF-6). A released client sends one every 8 s at most and never meets the rate: its first
+/// frame is relayed at once. A frame past it is `slow_down`, reaches nobody, and closes nothing.
+#[tokio::test]
+async fn typing_past_its_own_rate_is_refused_and_reaches_nobody() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let (member, member_token) = join(&db, &owner, "member@tinyserver.test", "member").await;
+        let (_, other_token) = join(&db, &owner, "other@tinyserver.test", "member").await;
+        let server = serve(&db, Limits::default()).await;
+        let (mut owner_ws, _) = connect(&server, &owner_token(&db).await, None).await;
+        let (mut other_ws, _) = connect(&server, &other_token, None).await;
+        let (mut member_ws, _) = connect(&server, &member_token, None).await;
+        let channels = db::list_channels(&db.runtime, &member)
+            .await
+            .expect("channels");
+        let general = channels
+            .as_array()
+            .expect("channels")
+            .iter()
+            .find(|channel| channel["name"] == "general")
+            .expect("the seeded general channel")["id"]
+            .as_str()
+            .expect("channel id")
+            .to_string();
+
+        // Twenty in a row: far past any typing rate, and inside the 40-frame burst of the
+        // socket's message rate, so each one is answered on its own.
+        let mut replies = Vec::new();
+        for n in 0..20_u32 {
+            replies.push(
+                answer(
+                    &mut member_ws,
+                    json!({"type": "typing", "ref": format!("t{n}"), "conversation_id": general}),
+                )
+                .await,
+            );
+        }
+        assert_eq!(replies[0], json!({"type": "ok", "ref": "t0"}));
+        let mut relayed = 0;
+        let mut refused = 0;
+        for (n, reply) in replies.iter().enumerate() {
+            let reference = format!("t{n}");
+            if reply["type"] == "ok" {
+                assert_eq!(*reply, json!({"type": "ok", "ref": reference}), "reply {n}");
+                relayed += 1;
+            } else {
+                assert_eq!(
+                    *reply,
+                    json!({"type": "error", "ref": reference, "code": "slow_down"}),
+                    "reply {n}"
+                );
+                refused += 1;
+            }
+        }
+        assert!(
+            refused > 0,
+            "twenty typing frames in a row were all relayed: typing has no rate of its own"
+        );
+        assert!(relayed > 0, "the first frames pass the burst");
+
+        // Each relayed frame reached the other members exactly once, in the shape every
+        // client knows. A refused one reached nobody: the next frame on each socket is the
+        // pong, and the sender's socket is still open.
+        for ws in [&mut owner_ws, &mut other_ws] {
+            for _ in 0..relayed {
+                assert_eq!(
+                    durable(ws).await,
+                    json!({"type": "typing", "conversation_id": general, "user_id": member.user_id})
+                );
+            }
+            ping(ws).await;
+        }
+        ping(&mut member_ws).await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_rolled_back_write_emits_nothing() {
     run(|db| async move {

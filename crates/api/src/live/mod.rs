@@ -81,6 +81,11 @@ pub struct Limits {
     /// `presence.set` frames one socket may send at once, and how often it gets one more back.
     pub presence_burst: u32,
     pub presence_every: Duration,
+    /// `typing` frames one socket may send at once, and how often it gets one more back. Each
+    /// costs a database round trip and a fan-out to a conversation, so the 20 a second of the
+    /// socket's message rate is too many on its own.
+    pub typing_burst: u32,
+    pub typing_every: Duration,
 }
 
 impl Default for Limits {
@@ -111,6 +116,8 @@ impl Default for Limits {
             e2ee_rekey_every: Duration::from_secs(2),
             presence_burst: 5,
             presence_every: Duration::from_secs(2),
+            typing_burst: 5,
+            typing_every: Duration::from_secs(3),
         }
     }
 }
