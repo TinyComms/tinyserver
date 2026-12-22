@@ -998,29 +998,32 @@ mod tests {
         use std::io::{BufRead, Write};
         use std::time::Duration;
         for (status, expected) in [("200 OK", 200), ("503 Service Unavailable", 503)] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("a listener on loopback");
+            let address = listener.local_addr().expect("the listener's address");
             let answered = std::thread::spawn(move || {
-                let (mut socket, _) = listener.accept().unwrap();
+                let (mut socket, _) = listener.accept().expect("the probe connects");
                 // The request's headers, read line by line until the empty line that ends them.
                 let mut asked = String::new();
                 let mut reader = std::io::BufReader::new(&mut socket);
                 loop {
                     let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    if reader.read_line(&mut line).expect("read the request") == 0 || line == "\r\n"
+                    {
                         break;
                     }
                     asked.push_str(&line);
                 }
-                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n")
+                    .expect("answer the probe");
                 asked
             });
             assert_eq!(
-                probe(address, Duration::from_secs(3)).unwrap(),
+                probe(address, Duration::from_secs(3)).expect("the probe reaches the listener"),
                 expected,
                 "{status}"
             );
-            let asked = answered.join().unwrap();
+            let asked = answered.join().expect("the listener's thread ends");
             assert!(asked.starts_with("GET /health HTTP/1.1\r\n"), "{asked}");
         }
     }
