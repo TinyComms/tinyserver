@@ -36,7 +36,7 @@
 -- server is replaced.
 -- It cannot be CONCURRENTLY: sqlx runs a migration in one transaction.
 --
--- Rollback: crates/db/rollback/0063_outbox_lookups.down.sql.
+-- Rollback: crates/db/rollback/0064_outbox_lookups.down.sql.
 
 CREATE INDEX outbox_message ON outbox ((payload #>> '{message,id}'))
     WHERE payload #>> '{message,id}' IS NOT NULL;

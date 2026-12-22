@@ -9,7 +9,7 @@ An edited or deleted message rewrites its earlier rows in the live event history
 account removes and rewrites the rows that name the person. Each of the five statements that do
 that (`app_scrub_outbox` in 0022; `app_delete_account` and `users_scrub_group_outbox` in 0056)
 looked for its rows by reading every row the outbox keeps, the last 24 hours of events, and an
-account deletion did it twice for every message the person wrote. Migration 0063 gives each
+account deletion did it twice for every message the person wrote. Migration 0064 gives each
 statement an index.
 
 The driver draws the plan Postgres makes for each statement, with sequential and plain index
