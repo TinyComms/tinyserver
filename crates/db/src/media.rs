@@ -1430,6 +1430,21 @@ mod tests {
         out.into_inner()
     }
 
+    /// A solid 16-bit RGBA PNG, encoded as fast as `image` can: the over-budget one is 288 MB of
+    /// pixels before deflate. Decoded, `image` holds 8 bytes for each of its pixels.
+    fn solid_png16(width: u32, height: u32) -> Vec<u8> {
+        let image = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(width, height);
+        let mut out = Vec::new();
+        image
+            .write_with_encoder(image::codecs::png::PngEncoder::new_with_quality(
+                &mut out,
+                image::codecs::png::CompressionType::Fast,
+                image::codecs::png::FilterType::NoFilter,
+            ))
+            .expect("16-bit png");
+        out
+    }
+
     #[tokio::test]
     async fn an_icon_over_four_megapixels_is_refused_from_its_header() {
         // Cut off where the pixels begin: the signature, IHDR, and the start of the first IDAT.
@@ -1459,6 +1474,60 @@ mod tests {
         drop(turns);
         let got = super::prepare_icon(&small).await.expect("four megapixels");
         assert_eq!((got.width, got.height), (2000, 2000));
+    }
+
+    /// 6000×6000 is 36 M pixels, inside the 40 M pixel cap. As 16-bit RGBA that decodes to
+    /// 36 M × 8 = 288,000,000 bytes, outside the 256 MiB byte cap. The caps counted 4 bytes a
+    /// pixel, 144,000,000, and let the image through to a full decode and a re-encode.
+    #[test]
+    fn a_16_bit_png_over_the_byte_budget_is_refused_from_its_header() {
+        // Prove the fixture before the refusal is asked for.
+        let bytes = solid_png16(6000, 6000);
+        assert_eq!(
+            (bytes[24], bytes[25]),
+            (16, 6),
+            "fixture must say bit depth 16 and colour type 6 (RGBA) in its IHDR"
+        );
+        assert!(
+            bytes.len() < 8 * 1024 * 1024,
+            "fixture is {} bytes on the wire; the default image cap is 8 MiB",
+            bytes.len()
+        );
+        let small = solid_png16(2000, 2000);
+        let decoded = image::load_from_memory(&small).expect("the fixture decodes");
+        assert!(
+            matches!(&decoded, image::DynamicImage::ImageRgba16(_)),
+            "image must decode 16-bit RGBA to Rgba16, not Rgba8"
+        );
+        let pixels: u64 = 6000 * 6000;
+        let bytes_per_pixel = u64::from(decoded.color().bytes_per_pixel());
+        assert!(
+            pixels <= super::MAX_PIXELS && pixels * bytes_per_pixel > super::MAX_RGBA,
+            "fixture must be inside the pixel cap and outside the byte cap"
+        );
+        // A 16-bit image inside the byte cap is a message image like any other.
+        let got = rewrite_raster(&small, "image/png").expect("a 16-bit message image");
+        assert_eq!((got.width, got.height), (2000, 2000));
+
+        // The big one is refused from its header, with the error `POST /v1/media` answers 415,
+        // and in no time: no pixel was decoded.
+        let started = std::time::Instant::now();
+        let result = rewrite_raster(&bytes, "image/png");
+        let took = started.elapsed();
+        match result {
+            Err(MessageError::UnsupportedMedia) => {}
+            Ok(rewritten) => panic!(
+                "a 6000×6000 16-bit RGBA PNG, {} bytes decoded, was rewritten to {}×{}",
+                pixels * bytes_per_pixel,
+                rewritten.width,
+                rewritten.height
+            ),
+            Err(other) => panic!("refused as {other:?}, not unsupported_media"),
+        }
+        assert!(
+            took.as_millis() < 200,
+            "must refuse from IHDR, before a decode, took {took:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
