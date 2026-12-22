@@ -156,14 +156,30 @@ services:
       - "${TINYSERVER_MEDIA_PORT:-50000}:${TINYSERVER_MEDIA_PORT:-50000}/udp"
       - "${TINYSERVER_MEDIA_PORT:-50000}:${TINYSERVER_MEDIA_PORT:-50000}/tcp"
     # Healthy while `GET /health` answers 200. The server binary asks inside the container, as
-    # the image has no HTTP client. The tunnel waits for this (see `tunnel`); a container that is
-    # unhealthy is not restarted by Compose on its own (deploy/README.md, "Health check").
+    # the image has no HTTP client, and on the loopback: `BIND` names every interface for the
+    # tunnel, and `0.0.0.0` is not an address that can be asked. The tunnel waits for this (see
+    # `tunnel`), so `docker compose up -d` waits for it too. A container that is unhealthy is not
+    # restarted by Compose on its own (deploy/README.md, "Health check").
+    #
+    # The first probe runs 30s after a start and the next 30s after the one before ends. A failed
+    # probe in the start period is not counted, and a probe that passes at any time is healthy.
+    #   * `serve` listens only once sign-in is ready, and it retries a provider that is not: 13
+    #     tries, each within 20s (discovery and keys, 10s each), 5s apart, so 320s at the most
+    #     for the one provider configured here (crates/server/src/main.rs, `sign_in`). The code
+    #     allows that start, so it must not fail: start_period is above it and the probe after it.
+    #   * A start that never answers is unhealthy 420s after it began: the probes at 360s, 390s
+    #     and 420s are the three that count (425s when each takes its whole 5s). `up -d` waits
+    #     that long and then fails, with the tunnel created and not started. Nothing starts it
+    #     later; `up -d` again, once the server answers, does.
+    #   * A start that ends well is healthy at the first probe after the server listens, so
+    #     within 30s of its first answer: 330s at the latest.
+    # The probe ends within 3s, connect, ask and answer together, inside `timeout`.
     healthcheck:
       test: ["CMD", "tinyserver", "health"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 20s
+      start_period: 340s
     restart: unless-stopped
     read_only: true
     cap_drop:

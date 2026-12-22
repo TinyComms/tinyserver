@@ -1,6 +1,6 @@
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
@@ -387,11 +387,11 @@ fn health(bind: Option<&str>) -> anyhow::Result<()> {
     }
 }
 
-/// Where the health check asks: the socket `BIND` names, or `127.0.0.1:8080` when it is unset,
-/// with every interface (`0.0.0.0`, `::`) replaced by the loopback of the same family, since only
-/// an address can be asked. `None` when `BIND` is not a socket address.
+/// Where the health check asks: the socket `BIND` names, or `127.0.0.1:8080` when it is unset or
+/// empty, with every interface (`0.0.0.0`, `::`) replaced by the loopback of the same family,
+/// since only an address can be asked. `None` when `BIND` is not a socket address.
 fn probe_target(bind: Option<&str>) -> Option<SocketAddr> {
-    let bind: SocketAddr = bind.unwrap_or("127.0.0.1:8080").parse().ok()?;
+    let bind = bind_address(bind).ok()?;
     let ip = match bind.ip() {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED) => IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(Ipv6Addr::UNSPECIFIED) => IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -400,25 +400,74 @@ fn probe_target(bind: Option<&str>) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, bind.port()))
 }
 
-/// The status code of `GET /health` on `address`, or an error when nothing answers in `within`.
+const DEFAULT_BIND: &str = "127.0.0.1:8080";
+
+/// The most of the answer's first line the health check reads. A status line is under 200 bytes,
+/// and the probe runs in the server's own memory limit.
+const MAX_STATUS_LINE: usize = 8192;
+
+/// The socket `BIND` names, or `DEFAULT_BIND` when it is unset or empty, as compose passes
+/// `${NAME:-}` through as empty. What `serve` listens on and `probe_target` asks.
+fn bind_address(bind: Option<&str>) -> Result<SocketAddr, std::net::AddrParseError> {
+    bind.filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_BIND)
+        .parse()
+}
+
+/// The status code `GET /health` gets on `address`. Connecting, asking and reading the answer's
+/// first line share one deadline of `within`, so the command ends within it whatever the other
+/// side does, and so before the `timeout` Compose gives it. Nothing after the status line is
+/// read: the end of the answer is not waited for, and it need not be UTF-8.
 fn probe(address: SocketAddr, within: Duration) -> anyhow::Result<u16> {
+    let deadline = Instant::now() + within;
+    let no_answer = || anyhow::anyhow!("GET /health on {address}: no answer in {within:?}");
+    // What is left of `within`.
+    let left = || -> anyhow::Result<Duration> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(no_answer())
+        } else {
+            Ok(remaining)
+        }
+    };
     let mut stream = TcpStream::connect_timeout(&address, within)
         .with_context(|| format!("connect {address}"))?;
+    let timeout = Some(left()?);
     stream
-        .set_read_timeout(Some(within))
+        .set_read_timeout(timeout)
         .context("set a read timeout")?;
     stream
-        .set_write_timeout(Some(within))
+        .set_write_timeout(timeout)
         .context("set a write timeout")?;
     write!(
         stream,
         "GET /health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-    )?;
-    let mut answer = String::new();
-    stream
-        .read_to_string(&mut answer)
-        .with_context(|| format!("read from {address}"))?;
-    let line = answer.lines().next().context("an empty answer")?;
+    )
+    .with_context(|| format!("ask {address} for /health"))?;
+    // The status line, a byte at a time, and nothing after it.
+    let mut line = Vec::new();
+    let mut byte = [0];
+    loop {
+        stream
+            .set_read_timeout(Some(left()?))
+            .context("set a read timeout")?;
+        let read = stream.read(&mut byte).map_err(|error| match error.kind() {
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => no_answer(),
+            _ => error.into(),
+        })?;
+        if read == 0 || byte[0] == b'\n' {
+            break;
+        }
+        if line.len() == MAX_STATUS_LINE {
+            bail!("GET /health on {address}: no line break in its first {MAX_STATUS_LINE} bytes");
+        }
+        line.push(byte[0]);
+    }
+    let line = String::from_utf8_lossy(&line);
+    let line = line.trim_end_matches('\r');
+    if line.is_empty() {
+        bail!("an empty answer from {address}");
+    }
     line.split(' ')
         .nth(1)
         .and_then(|code| code.parse().ok())
@@ -460,9 +509,7 @@ async fn serve() -> anyhow::Result<()> {
         );
     }
     let url = env_var("DATABASE_URL")?;
-    let bind: SocketAddr = env_var("BIND")
-        .unwrap_or_else(|_| "127.0.0.1:8080".to_string())
-        .parse()
+    let bind = bind_address(std::env::var("BIND").ok().as_deref())
         .context("BIND is not a socket address")?;
     let pool_size = env_count("TINYSERVER_DB_POOL", db::POOL_DEFAULT as usize)?;
     let pool = db::runtime_pool_sized(&url, u32::try_from(pool_size).unwrap_or(u32::MAX)).await?;

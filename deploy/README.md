@@ -274,9 +274,27 @@ The release that moved the database owner password out of the serving container 
 ## Health check
 
 The `tinyserver` container has a health check: every 30 seconds Compose runs `tinyserver health`
-inside it, which asks `GET /health` on the socket `BIND` names and exits 0 on `200`. The first 20
-seconds after a start do not count, and the container is unhealthy after three failures in a row.
-`docker compose ps` shows it, and the tunnel starts only once the server is healthy.
+inside it, which asks `GET /health` and exits 0 on `200`. It asks on the socket `BIND` names, and
+on the loopback when `BIND` names every interface, as the `0.0.0.0:8080` of `compose.yml` does:
+the server binds every interface for the tunnel, and only an address can be asked. The container
+is unhealthy after three failures in a row, `docker compose ps` shows it, and the tunnel starts
+only once the server is healthy.
+
+**`docker compose up -d` waits for that.** It returns once the check has passed, so within 30
+seconds of the server's first answer. It fails with `dependency failed to start: container … is
+unhealthy` when three probes in a row fail after the start period, which is 7 minutes after a
+start that never answers. A failed `up` leaves the tunnel created and not started, and nothing
+starts it later, not even when the server answers after all: run `docker compose up -d` again
+then. `deploy/release-cut.sh` runs the same `up`, so a start that fails this way ends the deploy
+with the new tree in place and no tunnel.
+
+The start period is 340 seconds because the server does not listen until it has reached its
+sign-in provider, and it keeps trying one that is not ready: 13 tries, each allowed 20 seconds,
+5 seconds apart, so 320 seconds at the most for the one provider `compose.yml` configures
+(`sign_in` in `crates/server/src/main.rs`). The slowest start the code allows is therefore never
+a failed start. The arithmetic is in the comment above `healthcheck` in `compose.yml`. With more
+than one provider (`TINYSERVER_OIDC_PROVIDERS`) the tries take as many times, as the providers
+are tried one after the other: raise `start_period` with them.
 
 `/health` answers `503` when the database or the schema cannot be read, and once the media
 server has stopped. **A container that is unhealthy is not restarted by Compose on its own.**
