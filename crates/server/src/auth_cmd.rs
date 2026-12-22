@@ -5,7 +5,7 @@
 //! Files that hold claim links or member emails are made with mode 0600 where the system has
 //! modes, are never overwritten, and are the only place a link is written: the log gets counts.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,8 @@ pub enum AuthCommand {
         /// How long a link works, 1 to 90 days.
         #[arg(long, default_value_t = 14)]
         days: i32,
-        /// Where to write the links. An existing file is not overwritten.
+        /// Where to write the links. An existing file is not overwritten, and then no link is
+        /// made.
         #[arg(long)]
         out: PathBuf,
     },
@@ -88,9 +89,9 @@ fn row(fields: &[&str]) -> String {
     line
 }
 
-/// A new file only the owner can read. It is not overwritten: an old file may hold links that
-/// are still live.
-fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
+/// A new file only the owner can read. It fails when the path is taken, so an old file that may
+/// hold links that are still live is never overwritten.
+fn create_private(path: &Path) -> anyhow::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -98,17 +99,34 @@ fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
+    options
         .open(path)
-        .with_context(|| format!("{} exists or cannot be created", path.display()))?;
-    file.write_all(contents.as_bytes())
-        .with_context(|| format!("write {}", path.display()))?;
+        .with_context(|| format!("{} exists or cannot be created", path.display()))
+}
+
+/// One text into a file `create_private` made, named when it fails.
+fn put(file: &mut File, path: &Path, text: &str) -> anyhow::Result<()> {
+    file.write_all(text.as_bytes())
+        .with_context(|| format!("write {}", path.display()))
+}
+
+/// Ends a file `create_private` made: what was written goes to disk, and a system that has no
+/// file modes is told that the file is not private.
+fn finish_private(path: &Path, file: File) {
     file.sync_all().ok();
-    #[cfg(not(unix))]
-    println!(
-        "This system has no file modes: make sure only you can read {}.",
-        path.display()
-    );
+    if cfg!(not(unix)) {
+        println!(
+            "This system has no file modes: make sure only you can read {}.",
+            path.display()
+        );
+    }
+}
+
+/// A new private file holding `contents`.
+fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
+    let mut file = create_private(path)?;
+    put(&mut file, path, contents)?;
+    finish_private(path, file);
     Ok(())
 }
 
@@ -202,8 +220,14 @@ async fn claim_links(
     Ok(())
 }
 
-/// One row in `out` per member with the link `mint` makes for them. Returns how many were
-/// made.
+/// The links file: a header, then one row per member as `mint` makes their link. Returns how
+/// many rows were written.
+///
+/// The file is made before the first link. Minting one replaces that member's older link at
+/// once, and the new token is in this file and nowhere else, so a file made last would leave
+/// every chosen member with no link that works whenever it could not be written. Each row is
+/// written as its link is made, so a failure partway leaves in the file every link made before
+/// it.
 async fn write_links<F, Fut>(
     out: &Path,
     members: &[&db::RosterRow],
@@ -214,17 +238,22 @@ where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = anyhow::Result<String>>,
 {
-    let mut text = row(&["user_id", "name", "email", "link"]);
+    let mut file = create_private(out)?;
+    put(&mut file, out, &row(&["user_id", "name", "email", "link"]))?;
     for member in members {
         let token = mint(member.user_id.clone()).await?;
-        text.push_str(&row(&[
-            &member.user_id,
-            &member.display_name,
-            member.email.as_deref().unwrap_or(""),
-            &api::claim_url(public, &token),
-        ]));
+        put(
+            &mut file,
+            out,
+            &row(&[
+                &member.user_id,
+                &member.display_name,
+                member.email.as_deref().unwrap_or(""),
+                &api::claim_url(public, &token),
+            ]),
+        )?;
     }
-    write_private(out, &text)?;
+    finish_private(out, file);
     Ok(members.len())
 }
 
@@ -435,6 +464,32 @@ mod tests {
                 "user_id\tname\temail\tlink\n",
                 "ada\tName ada\tada@example.org",
                 "\thttps://chat.example.org/v1/auth/passkey/claim#token-for-ada\n",
+            ),
+        );
+        assert_eq!(links_made(&mints), ["ada", "grace"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn each_member_gets_one_row_with_their_own_link() {
+        let dir = scratch("all");
+        let out = dir.join("claims.tsv");
+        let mints = Arc::new(Mutex::new(Vec::new()));
+        let (ada, grace) = (member("ada"), member("grace"));
+
+        let made = write_links(&out, &[&ada, &grace], PUBLIC, mint(&mints, None))
+            .await
+            .expect("written");
+
+        assert_eq!(made, 2);
+        assert_eq!(
+            std::fs::read_to_string(&out).expect("read"),
+            concat!(
+                "user_id\tname\temail\tlink\n",
+                "ada\tName ada\tada@example.org",
+                "\thttps://chat.example.org/v1/auth/passkey/claim#token-for-ada\n",
+                "grace\tName grace\tgrace@example.org",
+                "\thttps://chat.example.org/v1/auth/passkey/claim#token-for-grace\n",
             ),
         );
         assert_eq!(links_made(&mints), ["ada", "grace"]);
