@@ -20,7 +20,7 @@ The compose file publishes one port: `TINYSERVER_MEDIA_PORT`, UDP and TCP, the s
 | tinyserver HTTP | The TCP peer is cloudflared (a private address on the `inside` network). Only `/v1/auth/start`, `/v1/auth/token` and `/v1/auth/join` use an address: the rate limiter | Not stored. The limiter keeps a truncated SHA-256 of the address (IPv6 by /64) under a per-process random secret, with hit times, for 60 seconds, in memory | Nine unit tests in `limit.rs`; `a_sixth_try_in_a_minute_is_told_to_slow_down` |
 | tinyserver auth | No address is written to `auth_pending`, `auth_codes`, `sessions` or `users` | No column exists for one | Schema search, [`metadata.md`](metadata.md) section 1 |
 | Live socket (WebSocket) | No address use at all: per-user (3) and total (1024) socket caps, per-socket frame rate | No | `a_fourth_socket_closes_the_oldest`, `the_total_cap_refuses_before_the_upgrade` |
-| SFU, UDP | Looks up the source address in a map to route packets to a participant; per-source packet budget (1,000 a second, burst 2,000, at most 4,096 sources tracked); learns a participant's address from its first STUN check | In memory for the life of the participant | `crates/sfu/tests/*` (routing, caps); no test asserts the address is never forwarded |
+| SFU, UDP | Looks up the source address in a map to route packets to a participant; per-source packet budget (4,000 a second, burst 8,000, at most 4,096 sources tracked); learns a participant's address from its first STUN check | In memory for the life of the participant | `crates/sfu/tests/*` (routing, caps); no test asserts the address is never forwarded |
 | SFU, TCP | Per-stream accounting: 256 open, 16 per source IP, 64 unverified; a stream is bound to the participant whose STUN it carried first | In memory | `crates/sfu/tests/tcp.rs` |
 | Logging | `peer` is dropped from stderr always; the ring keeps it only when `TINYSERVER_LOG_PEER_IP=on` and the SFU emits it at debug | Off by default | `peer_is_operator_blind_and_ring_gated` |
 | Pocket ID | Records the client IP in its audit log (90 days by default) | Yes, in `pocketid_data` | Not verified for `v2.19.1`; [`metadata.md`](metadata.md) section 12 |
@@ -85,7 +85,7 @@ What exists (`docs/calls.md` "Limits", `crates/sfu`):
 | Forwarded audio per publisher | 192 kb/s | `sfu::Config::audio_kbps` |
 | Camera per publisher | 2,400 kb/s high layer, 700 kb/s low | `camera_high_kbps`, `camera_low_kbps` |
 | Share per publisher | 5,000 kb/s | `share_kbps` |
-| Packets per source address | 2,000 a second, burst 4,000; 4,096 sources | `packets_per_second`, `packet_burst` |
+| Packets per source address | 4,000 a second, burst 8,000; 4,096 sources | `packets_per_second`, `packet_burst` |
 | TCP streams | 256, 16 per source, 64 unverified; 5 s handshake, 30 s idle | `tcp_*` |
 | Upload budget for all calls | None unless set | `TINYSERVER_MEDIA_EGRESS_KBPS` (kb/s; a non-positive value fails startup) |
 | Container limits | tinyserver 1 GB, 2 CPUs, 512 pids; Postgres 1 GB; clamd 3 GB; Pocket ID and cloudflared 256 MB | compose variables |
