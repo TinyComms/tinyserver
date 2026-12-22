@@ -728,13 +728,30 @@ async fn a_typing_frame_in_a_channel_everyone_can_view_costs_no_permission_looku
             .await
             .expect("one call by hand");
         assert_eq!(permission_lookups(&db.owner).await - before, 1, "the counter does not count");
-        // What the 34 more members cost. A few calls that are not the frame's own may land in
-        // the window while the test's other work runs, so a handful is noise. On the base
+        // What the 34 more members cost. The sender's own checks cost one to three calls, and
+        // not the same number each time (on the base server seven and forty-two were measured,
+        // where the members' own are six and thirty-nine), so a handful is that. On the base
         // server the 34 members cost 35.
         let grown = many - few;
         assert!(
             grown <= 5,
             "with seven members a frame evaluated the channel permission function {few} times, with forty {many}: one per member"
+        );
+
+        // The counter sits on the measured path: in the restricted channel a frame still costs
+        // a lookup per member, with the same forty.
+        let before = permission_lookups(&db.owner).await;
+        db::typing_recipients(&tracked, typer, &staff)
+            .await
+            .expect("typing recipients with forty members in the restricted channel");
+        let restricted = permission_lookups(&db.owner).await - before;
+        eprintln!(
+            "a typing frame costs {few} permission lookups with seven members, {many} with forty, \
+             and {restricted} with forty in a restricted channel"
+        );
+        assert!(
+            restricted >= 30,
+            "a frame in a restricted channel costs a lookup per member; with forty it cost {restricted}, so the counter is not counting"
         );
     })
     .await;
