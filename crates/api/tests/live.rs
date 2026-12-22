@@ -1702,7 +1702,10 @@ async fn a_room_deleted_while_its_joiners_room_check_is_held_ends_as_room_delete
             ended.push(frame["user_id"].as_str().expect("user").to_string());
         }
         ended.sort();
-        assert_eq!(ended, vec![a.user_id.clone(), c.user_id.clone()]);
+        // The ids are random, so the expected side is sorted as well.
+        let mut seats = vec![a.user_id.clone(), c.user_id.clone()];
+        seats.sort();
+        assert_eq!(ended, seats);
         let (_, ready) = connect(&server, &token, None).await;
         assert_eq!(ready["calls"], json!([]));
     })
