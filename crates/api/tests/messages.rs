@@ -560,33 +560,50 @@ async fn a_private_channels_events_reach_only_members_who_can_view_it() {
     .await;
 }
 
-/// How often a PL/pgSQL function has run in this database. Postgres counts them only for a
-/// session that asked for it (`track_functions`), and keeps a session's counts to itself until
-/// it flushes them, so the session that made the calls runs `pg_stat_force_next_flush` first.
-async fn function_calls(pool: &sqlx::PgPool, function: &str) -> i64 {
-    sqlx::query_scalar(
-        "SELECT calls FROM pg_stat_user_functions WHERE funcid = to_regprocedure($1::text)",
-    )
-    .bind(function)
-    .fetch_optional(pool)
-    .await
-    .expect("function statistics")
-    .unwrap_or(0)
+/// Counts calls of `app_channel_perms_of`. Postgres's own function statistics tell how often a
+/// function ran only to a superuser (`track_functions`), and the tests run as the owner and the
+/// runtime role. So the function is counted where the other functions name it: the owner
+/// renames it and puts a wrapper with its name and attributes in its place, which counts a
+/// call on a sequence and hands over to the renamed function. Only this test's database sees
+/// that. A session that parsed the name before keeps calling the renamed function, so a session
+/// that is to be measured connects after this.
+async fn count_the_permission_function(owner: &sqlx::PgPool) {
+    for statement in [
+        "ALTER FUNCTION public.app_channel_perms_of(uuid, uuid) RENAME TO app_channel_perms_of_uncounted",
+        "CREATE SEQUENCE app_channel_perms_of_calls",
+        "CREATE FUNCTION app_channel_perms_of(p_channel uuid, p_user uuid)
+         RETURNS bigint
+         LANGUAGE plpgsql
+         STABLE
+         SECURITY DEFINER
+         SET search_path = public
+         AS $$
+         BEGIN
+             PERFORM nextval('app_channel_perms_of_calls');
+             RETURN app_channel_perms_of_uncounted(p_channel, p_user);
+         END;
+         $$",
+    ] {
+        sqlx::query(statement).execute(owner).await.expect("count the permission function");
+    }
 }
 
+/// How often the wrapper has been called so far.
+async fn permission_lookups(owner: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar("SELECT last_value FROM app_channel_perms_of_calls")
+        .fetch_one(owner)
+        .await
+        .expect("how often the permission function ran")
+}
 /// Who sees a typing frame is decided as before: every other member in a channel everyone can
 /// view, the members who can view a restricted channel, the other person in a direct. What
 /// must change is the cost (issue #99, SF-6): a frame in a channel everyone can view evaluated
-/// the channel permission function once per member of the community. The calls are counted with
-/// Postgres's own function statistics, on one connection of the runtime role whose counts are
-/// flushed before they are read. `app_open_conversation` checks the sender's view and speak with
-/// that function, so a frame costs two calls and no more, whatever the community's size.
+/// the channel permission function once per member of the community. The calls are counted as
+/// `count_the_permission_function` says. A frame is measured with seven members and again with
+/// forty: what it costs must not grow.
 #[tokio::test]
 async fn a_typing_frame_in_a_channel_everyone_can_view_costs_no_permission_lookup_per_member() {
     run(|db| async move {
-        const PERMISSIONS: &str = "public.app_channel_perms_of(uuid, uuid)";
-        const AUDIENCE: &str = "public.app_typing_recipients(uuid)";
-
         let owner = first_owner(&db).await;
         let owner_token = session(&db, &owner.user_id).await;
         let mut members = Vec::new();
@@ -646,55 +663,19 @@ async fn a_typing_frame_in_a_channel_everyone_can_view_costs_no_permission_looku
             assert_eq!(status, StatusCode::OK, "{put}");
         }
 
-        // One connection of the runtime role, which counts calls to functions written in
-        // PL/pgSQL from here on.
+        // The permission function is counted from here on, and the frame is made on one
+        // connection of the runtime role, as the socket's would be.
+        count_the_permission_function(&db.owner).await;
         let tracked = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .connect_with(db.runtime.connect_options().as_ref().clone())
             .await
             .expect("one runtime connection");
-        sqlx::query("SET track_functions = 'pl'")
-            .execute(&tracked)
-            .await
-            .expect("count function calls");
-        sqlx::query("SELECT pg_stat_force_next_flush()")
-            .execute(&tracked)
-            .await
-            .expect("flush");
-        let before = (
-            function_calls(&db.owner, PERMISSIONS).await,
-            function_calls(&db.owner, AUDIENCE).await,
-        );
-
+        let before = permission_lookups(&db.owner).await;
         let mut public = db::typing_recipients(&tracked, typer, &square)
             .await
             .expect("typing recipients");
-
-        // The counts are read back once that connection has flushed them.
-        let mut counted = (0, 0);
-        for _ in 0..40 {
-            sqlx::query("SELECT pg_stat_force_next_flush()")
-                .execute(&tracked)
-                .await
-                .expect("flush");
-            counted = (
-                function_calls(&db.owner, PERMISSIONS).await - before.0,
-                function_calls(&db.owner, AUDIENCE).await - before.1,
-            );
-            if counted.1 == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert_eq!(
-            counted.1, 1,
-            "Postgres did not count the frame, so nothing was measured"
-        );
-        assert_eq!(
-            counted.0, 2,
-            "one typing frame evaluated the channel permission function {} times",
-            counted.0
-        );
+        let few = permission_lookups(&db.owner).await - before;
 
         // The audience is the same set as before in each kind of conversation.
         let mut others: Vec<String> = std::iter::once(owner.user_id.clone())
@@ -727,6 +708,30 @@ async fn a_typing_frame_in_a_channel_everyone_can_view_costs_no_permission_looku
                 .await
                 .expect("typing recipients in the direct");
         assert_eq!(peer, vec![members[1].0.user_id.clone()]);
+
+        // The same frame with forty members: what it costs must not grow with the community.
+        for n in 6..40 {
+            join(&db, &owner, &format!("member{n}@tinyserver.test"), "member").await;
+        }
+        let before = permission_lookups(&db.owner).await;
+        db::typing_recipients(&tracked, typer, &square)
+            .await
+            .expect("typing recipients with forty members");
+        let many = permission_lookups(&db.owner).await - before;
+
+        // The counter counts: one call made by hand is one more.
+        let before = permission_lookups(&db.owner).await;
+        sqlx::query("SELECT public.app_channel_perms_of($1::uuid, $2::uuid)")
+            .bind(&square)
+            .bind(&typer.user_id)
+            .execute(&db.owner)
+            .await
+            .expect("one call by hand");
+        assert_eq!(permission_lookups(&db.owner).await - before, 1, "the counter does not count");
+        assert_eq!(
+            few, many,
+            "with seven members a frame evaluated the channel permission function {few} times, with forty {many} times"
+        );
     })
     .await;
 }
