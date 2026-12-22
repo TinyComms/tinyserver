@@ -1,5 +1,6 @@
 //! Deletes rows that can no longer be used. Accepted invites are kept for the invite list.
-//! Unfinished sign-ins and unredeemed one-time codes go once they expire.
+//! Unfinished sign-ins and unredeemed one-time codes go once they expire. So does a back-channel
+//! logout token the server acted on, once the window of its `iat` is over; it is not counted.
 //! Outbox rows are kept 24 hours, which is how far back a live socket can resume.
 //! Resolved abuse reports go after `TINYSERVER_REPORT_RETENTION_DAYS` (90), unless on hold.
 //! Device links go when they expire; their archive files an hour later, and any archive file no
