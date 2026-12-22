@@ -1,0 +1,10 @@
+{
+  "id": "image-decode-byte-budget",
+  "title": "A 16-bit PNG whose decoded pixels are over the 256 MiB budget is refused from its header, before it is decoded",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": [],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "one unit test of the rewrite every image upload goes through, not released-client or native GUI certification",
+  "native_client_proof": "no released client can tell this 415 from any other; the cap is the server's and older clients already handle 415 unsupported_media"
+}

@@ -1118,8 +1118,19 @@ async fn call_join(
         return Ok(Err(refused.code()));
     }
     // A delete that committed during the first check was followed before this seat existed.
+    // Only a room the server reads gone ends its call. The first read asks what the caller may
+    // see: an override or a role changed, a removal, or a deleted account hides a room that is
+    // still there, and then the caller alone loses their seat. A read that fails proves no
+    // delete, so it costs the caller their seat too.
     if let Err("not_found") = room_exists(hub, me, room_id).await {
-        hub.end_room(room_id, Reason::RoomDeleted);
+        match db::room_present(&hub.pool, &me.user_id, room_id).await {
+            Ok(false) => hub.end_room(room_id, Reason::RoomDeleted),
+            Ok(true) => hub.kick_seat(room_id, &me.user_id, Reason::Removed),
+            Err(error) => {
+                tracing::warn!(%error, "the room read after a seat failed");
+                hub.kick_seat(room_id, &me.user_id, Reason::Removed);
+            }
+        }
         return Ok(Err("not_found"));
     }
     Ok(Ok(answer.map_or(Done::Ok, Done::Answer)))

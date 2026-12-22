@@ -161,6 +161,36 @@ async fn me(app: &Router, token: &str) -> (StatusCode, Value) {
         .await
 }
 
+/// What `POST /v1/auth/backchannel-logout` answers a token it will not act on.
+const LOGOUT_REFUSED: &str = r#"{"error":"invalid_request"}"#;
+
+/// Posts a logout token the way a provider does. The status and the body.
+async fn post_logout(app: &Router, token: &str) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/auth/backchannel-logout")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("logout_token={token}")))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status();
+    let cache = response.headers().get(header::CACHE_CONTROL).cloned();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    assert_eq!(
+        cache.as_ref().map(|value| value.as_bytes()),
+        Some(&b"no-store"[..])
+    );
+    (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
+}
+
 #[tokio::test]
 async fn the_config_names_the_providers() {
     run(|db| async move {
@@ -871,6 +901,143 @@ async fn admin_groups_alone_do_not_open_the_door() {
 }
 
 #[tokio::test]
+async fn a_read_only_suspension_signs_members_in_but_lets_nobody_join_with_an_invite() {
+    run(|db| async move {
+        // The operator's suspension is read again on every request, so a test sees it at once.
+        std::env::set_var("TINYSERVER_OPERATOR_REFRESH_MS", "0");
+        let owner = first_owner(&db).await;
+        let provider = Provider::start().await;
+        let app = api::router(db.runtime.clone(), Some(provider.sign_in().await));
+        // No suspension: an invite lets a person in.
+        let ada = sign_in(
+            &app,
+            &provider,
+            json!({"invite": invite(&db, &owner, "member").await}),
+            Person::new("ada"),
+        )
+        .await;
+        assert_eq!(ada["role"], "member");
+        let before = users(&db).await;
+
+        db::set_operator_mode(&db.owner, db::Mode::ReadOnly, Some("held"))
+            .await
+            .expect("suspend");
+        // A member who comes with an invite signs in as before.
+        let again = sign_in(
+            &app,
+            &provider,
+            json!({"invite": invite(&db, &owner, "member").await}),
+            Person::new("ada"),
+        )
+        .await;
+        assert_eq!(again["user_id"], ada["user_id"]);
+        assert_eq!(again["role"], "member");
+        // Somebody new with an invite is turned away, and nothing is written for them.
+        let held = invite(&db, &owner, "member").await;
+        let back = through_provider(
+            &app,
+            &provider,
+            &Client::new(),
+            json!({"invite": held}),
+            Person::new("newcomer"),
+            Tamper::default(),
+        )
+        .await;
+        assert_eq!(
+            back.get("error").map(String::as_str),
+            Some("not_member"),
+            "{back:?}"
+        );
+        assert!(!back.contains_key("code"), "{back:?}");
+        assert_eq!(users(&db).await, before);
+        assert!(
+            db::invite_usable(&db.runtime, &common::invite_hash(&held))
+                .await
+                .expect("invite"),
+            "the invite was spent"
+        );
+
+        // Resumed: the same invite lets them in.
+        db::set_operator_mode(&db.owner, db::Mode::Normal, None)
+            .await
+            .expect("resume");
+        let joined = sign_in(
+            &app,
+            &provider,
+            json!({"invite": held}),
+            Person::new("newcomer"),
+        )
+        .await;
+        assert_eq!(joined["role"], "member");
+        assert_eq!(users(&db).await, before + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_only_suspension_lets_nobody_in_by_the_providers_groups_and_lifts_nobody() {
+    run(|db| async move {
+        std::env::set_var("TINYSERVER_OPERATOR_REFRESH_MS", "0");
+        let provider = Provider::start().await;
+        let mut config = provider.provider_config("default");
+        config.member_groups = vec!["chat".into()];
+        config.admin_groups = vec!["staff".into()];
+        let sign_in = api::SignIn::discover(oidc::config(vec![config]))
+            .await
+            .expect("discover");
+        let app = api::router(db.runtime.clone(), Some(sign_in));
+        // No suspension: a joining group lets a person in.
+        let chatter = sign_in_as(&app, &provider, Person::new("chatter").groups(&["chat"])).await;
+        assert_eq!(chatter["role"], "member");
+        let before = users(&db).await;
+
+        db::set_operator_mode(&db.owner, db::Mode::ReadOnly, Some("held"))
+            .await
+            .expect("suspend");
+        let back = through_provider(
+            &app,
+            &provider,
+            &Client::new(),
+            json!({}),
+            Person::new("newcomer").groups(&["chat"]),
+            Tamper::default(),
+        )
+        .await;
+        assert_eq!(
+            back.get("error").map(String::as_str),
+            Some("not_member"),
+            "{back:?}"
+        );
+        assert_eq!(users(&db).await, before);
+        // A member signs in, and is not lifted to admin while the community is suspended.
+        let kept = sign_in_as(
+            &app,
+            &provider,
+            Person::new("chatter").groups(&["chat", "staff"]),
+        )
+        .await;
+        assert_eq!(kept["user_id"], chatter["user_id"]);
+        assert_eq!(kept["role"], "member", "nothing is written to lift them");
+
+        // Resumed: both happen on the next sign-in.
+        db::set_operator_mode(&db.owner, db::Mode::Normal, None)
+            .await
+            .expect("resume");
+        let lifted = sign_in_as(
+            &app,
+            &provider,
+            Person::new("chatter").groups(&["chat", "staff"]),
+        )
+        .await;
+        assert_eq!(lifted["role"], "admin");
+        let joined = sign_in_as(&app, &provider, Person::new("newcomer").groups(&["chat"])).await;
+        assert_eq!(joined["role"], "member");
+        assert_eq!(users(&db).await, before + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn back_channel_logout_ends_the_sessions_the_provider_names() {
     run(|db| async move {
         let owner = first_owner(&db).await;
@@ -884,28 +1051,7 @@ async fn back_channel_logout_ends_the_sessions_the_provider_names() {
         let second_token = second["token"].as_str().expect("token").to_string();
         let owner_token = common::session(&db, &owner.user_id).await;
 
-        let logout = |token: String| {
-            let app = app.clone();
-            async move {
-                let body = format!("logout_token={token}");
-                let response = app
-                    .oneshot(
-                        Request::post("/v1/auth/backchannel-logout")
-                            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                            .body(Body::from(body))
-                            .expect("request"),
-                    )
-                    .await
-                    .expect("response");
-                let status = response.status();
-                let cache = response.headers().get(header::CACHE_CONTROL).cloned();
-                let bytes = response.into_body().collect().await.expect("body").to_bytes();
-                assert_eq!(cache.as_ref().map(|value| value.as_bytes()), Some(&b"no-store"[..]));
-                (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
-            }
-        };
-
-        let refused = r#"{"error":"invalid_request"}"#.to_string();
+        let refused = LOGOUT_REFUSED.to_string();
         let bad_tokens = [
             ("no event", provider.logout_token(json!({"sid": "sid-1", "events": null}))),
             ("wrong event", provider.logout_token(json!({"sid": "sid-1", "events": {"x": {}}}))),
@@ -951,23 +1097,24 @@ async fn back_channel_logout_ends_the_sessions_the_provider_names() {
             ("not a JWT", "garbage".to_string()),
         ];
         for (what, token) in bad_tokens {
-            let (status, body) = logout(token).await;
+            let (status, body) = post_logout(&app, &token).await;
             assert_eq!((status, body), (StatusCode::BAD_REQUEST, refused.clone()), "{what}");
         }
         assert_eq!(me(&app, &first_token).await.0, StatusCode::OK);
 
-        let (status, body) = logout(provider.logout_token(json!({"sid": "sid-1"}))).await;
+        let (status, body) = post_logout(&app, &provider.logout_token(json!({"sid": "sid-1"}))).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
         assert_eq!(me(&app, &first_token).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(me(&app, &second_token).await.0, StatusCode::OK, "another provider session");
 
-        let (status, _) = logout(provider.logout_token(json!({"sub": "moss"}))).await;
+        let (status, _) = post_logout(&app, &provider.logout_token(json!({"sub": "moss"}))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(me(&app, &second_token).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(me(&app, &owner_token).await.0, StatusCode::OK, "sessions from elsewhere stay");
 
         // Someone the server never saw: nothing to end, still 200.
-        let (status, _) = logout(provider.logout_token(json!({"sub": "nobody", "sid": "s"}))).await;
+        let (status, _) =
+            post_logout(&app, &provider.logout_token(json!({"sub": "nobody", "sid": "s"}))).await;
         assert_eq!(status, StatusCode::OK);
         let logouts: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM audit_log WHERE action = 'session.logout' AND detail->>'via' = 'backchannel'",
@@ -976,6 +1123,157 @@ async fn back_channel_logout_ends_the_sessions_the_provider_names() {
         .await
         .expect("audit");
         assert_eq!(logouts, 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_back_channel_logout_token_ends_sessions_once() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let provider = Provider::start().await;
+        let app = api::router(db.runtime.clone(), Some(provider.sign_in().await));
+        let invite = invite(&db, &owner, "member").await;
+        let moss = || Person::new("moss").sid("sid-1");
+
+        let first = sign_in(&app, &provider, json!({"invite": invite}), moss()).await;
+        let first_token = first["token"].as_str().expect("token").to_string();
+        // The one request the provider makes for that provider session.
+        let token = provider.logout_token(json!({"sid": "sid-1"}));
+        let (status, body) = post_logout(&app, &token).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
+        assert_eq!(me(&app, &first_token).await.0, StatusCode::UNAUTHORIZED);
+
+        // The person signs in again. Whoever kept that one request posts it once more.
+        let again = sign_in_as(&app, &provider, moss()).await;
+        let again_token = again["token"].as_str().expect("token").to_string();
+        let (status, body) = post_logout(&app, &token).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::BAD_REQUEST, LOGOUT_REFUSED),
+            "a logout token ends sessions once"
+        );
+        assert_eq!(me(&app, &again_token).await.0, StatusCode::OK);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_logout_token_with_another_jti_is_another_logout() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let provider = Provider::start().await;
+        let app = api::router(db.runtime.clone(), Some(provider.sign_in().await));
+        let invite = invite(&db, &owner, "member").await;
+        let moss = || Person::new("moss").sid("sid-1");
+
+        let first = sign_in(&app, &provider, json!({"invite": invite}), moss()).await;
+        let first_token = first["token"].as_str().expect("token").to_string();
+        let (status, _) = post_logout(
+            &app,
+            &provider.logout_token(json!({"sid": "sid-1", "jti": "first"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the provider's first logout");
+        assert_eq!(me(&app, &first_token).await.0, StatusCode::UNAUTHORIZED);
+
+        // The person signs in again and the provider logs them out again: a new token.
+        let again = sign_in_as(&app, &provider, moss()).await;
+        let again_token = again["token"].as_str().expect("token").to_string();
+        let (status, _) = post_logout(
+            &app,
+            &provider.logout_token(json!({"sid": "sid-1", "jti": "second"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "another jti is another logout");
+        assert_eq!(me(&app, &again_token).await.0, StatusCode::UNAUTHORIZED);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_logout_token_is_kept_until_its_iat_leaves_the_window() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let provider = Provider::start().await;
+        let app = api::router(db.runtime.clone(), Some(provider.sign_in().await));
+        let invite = invite(&db, &owner, "member").await;
+        let moss = || Person::new("moss").sid("sid-1");
+        sign_in(&app, &provider, json!({"invite": invite}), moss()).await;
+
+        // An `iat` may be 60 seconds ahead of this server and 10 minutes behind it. One second
+        // past that, the token is refused as ever.
+        let (status, body) = post_logout(
+            &app,
+            &provider.logout_token(json!({
+                "sid": "sid-1", "jti": "too-old", "iat": chrono::Utc::now().timestamp() - 601,
+            })),
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::BAD_REQUEST, LOGOUT_REFUSED)
+        );
+
+        // Ten seconds short of that edge: inside the window.
+        let issued = chrono::Utc::now().timestamp() - 590;
+        let edge = provider.logout_token(json!({"sid": "sid-1", "jti": "edge", "iat": issued}));
+        let second = sign_in_as(&app, &provider, moss()).await;
+        let second_token = second["token"].as_str().expect("token").to_string();
+        let (status, body) = post_logout(&app, &edge).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::OK, ""),
+            "the last ten seconds of the window count"
+        );
+        assert_eq!(me(&app, &second_token).await.0, StatusCode::UNAUTHORIZED);
+
+        let third = sign_in_as(&app, &provider, moss()).await;
+        let third_token = third["token"].as_str().expect("token").to_string();
+        let (status, body) = post_logout(&app, &edge).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::BAD_REQUEST, LOGOUT_REFUSED),
+            "inside its window, a second post is refused"
+        );
+        assert_eq!(
+            me(&app, &third_token).await.0,
+            StatusCode::OK,
+            "and ends nothing"
+        );
+
+        // What is kept lasts the rest of that window, its last second included.
+        let until: i64 = sqlx::query_scalar(
+            "SELECT extract(epoch from expires_at)::bigint FROM auth_logout_tokens",
+        )
+        .fetch_one(&db.owner)
+        .await
+        .expect("kept");
+        assert_eq!(
+            until,
+            issued + 601,
+            "kept through the last second of the window"
+        );
+
+        // Once the window is over it refuses nothing, even before the sweep deletes it: the
+        // same `jti` on a new token goes as it did on the first.
+        sqlx::query("UPDATE auth_logout_tokens SET expires_at = now() - interval '1 second'")
+            .execute(&db.owner)
+            .await
+            .expect("the window is over");
+        let fourth = sign_in_as(&app, &provider, moss()).await;
+        let fourth_token = fourth["token"].as_str().expect("token").to_string();
+        let (status, _) = post_logout(
+            &app,
+            &provider.logout_token(json!({"sid": "sid-1", "jti": "edge"})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "after its window the jti is free again"
+        );
+        assert_eq!(me(&app, &fourth_token).await.0, StatusCode::UNAUTHORIZED);
     })
     .await;
 }
@@ -1299,6 +1597,63 @@ async fn someone_new_with_an_invite_gets_one_single_use_signup_link_and_joins() 
         let (status, _, _) = post_join(&app, &state, &common::fresh_address()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(pocket.asked().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_only_suspension_makes_no_sign_up_link_for_an_invite() {
+    run(|db| async move {
+        // The operator's suspension is read again on every request, so a test sees it at once.
+        std::env::set_var("TINYSERVER_OPERATOR_REFRESH_MS", "0");
+        let owner = first_owner(&db).await;
+        let provider = Provider::start().await;
+        let pocket = PocketId::start().await;
+        let app = api::router(
+            db.runtime.clone(),
+            Some(account_making(&provider, &pocket, &[]).await),
+        );
+        let invite = invite(&db, &owner, "member").await;
+        let client = Client::new();
+        // tinyclient opens the join page, which is still a read.
+        let opened = start(&app, &client, json!({"invite": invite})).await;
+        let state = join_state(&opened).expect("start sends the browser to the join page");
+        let before = users(&db).await;
+
+        db::set_operator_mode(&db.owner, db::Mode::ReadOnly, Some("held"))
+            .await
+            .expect("suspend");
+        let (status, _, body) = post_join(&app, &state, &common::fresh_address()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let refused: Value = serde_json::from_str(&body).expect("the gate answers in JSON");
+        assert_eq!(
+            refused,
+            json!({"error": "read_only", "mode": "read_only", "notice": "held"})
+        );
+        assert!(pocket.asked().is_empty(), "a sign-up link was made");
+        assert_eq!(users(&db).await, before);
+
+        // Resumed: the same form makes the link, and the person joins with it.
+        db::set_operator_mode(&db.owner, db::Mode::Normal, None)
+            .await
+            .expect("resume");
+        let (status, headers, made) = post_join(&app, &state, &common::fresh_address()).await;
+        html_page(status, &headers);
+        assert!(made.contains("Make my account"), "{made}");
+        assert_eq!(pocket.asked().len(), 1);
+        let (code, provider_state) = provider.authorize(
+            &link(&made, "Continue"),
+            Person::new("newcomer"),
+            Tamper::default(),
+        );
+        assert_eq!(provider_state, state);
+        let (status, headers, _) = callback(&app, &code, &provider_state).await;
+        let back = back_at_client(status, &headers);
+        assert_eq!(back["state"], client.state);
+        let (status, body) = token(&app, &back["code"], &client.verifier).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["role"], "member");
+        assert_eq!(users(&db).await, before + 1);
     })
     .await;
 }

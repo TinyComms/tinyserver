@@ -98,9 +98,9 @@ No session.
 | `POST /v1/auth/start` | `{redirect_uri, code_challenge, code_challenge_method, state, invite?, provider?}`. `code_challenge_method` must be `S256`. `redirect_uri` must be `http://127.0.0.1:<port>/callback` or `http://[::1]:<port>/callback`. The client's `state` is 16 to 128 unreserved characters. `invite` is the token from `POST /v1/invites`. → `{authorize_url}` |
 | `GET /v1/auth/callback` | The provider's redirect. On success, `302` to the loopback redirect with `code` and the client's `state`. On failure, the same redirect with `error` of `not_member`, `banned`, `denied`, or `failed`. |
 | `POST /v1/auth/token` | `{code, code_verifier}` → `{token, user_id, email, display_name, role}`. This object does not include `owner`, `roles`, `permissions`, or `rank`; `GET /v1/me` does. |
-| `POST /v1/auth/backchannel-logout` | Form field `logout_token`. `200` with no body. A bad token is `400` `invalid_request`. Sessions for that provider `sid` or subject end. |
+| `POST /v1/auth/backchannel-logout` | Form field `logout_token`. `200` with no body. A bad token is `400` `invalid_request`. Sessions for that provider `sid` or subject end. A token works once: posted again while its `iat` is inside the window (60 seconds ahead to 10 minutes behind), it is refused the same way. |
 
-`start` keeps the pending sign-in for 10 minutes. The one-time code lives 60 seconds and is spent on the first `token` try, right or wrong. Both are stored as the SHA-256 of the secret. JSON errors on these routes: `bad_request`, `invalid_grant`, and `invalid_request` are `400`; a database failure is `500` `unavailable`.
+`start` keeps the pending sign-in for 10 minutes. The one-time code lives 60 seconds and is spent on the first `token` try, right or wrong. Both are stored as the SHA-256 of the secret. A back-channel logout token that ended sessions is kept the same way, by the SHA-256 of its issuer and `jti`, for as long as its `iat` can still be inside that window; the sweep deletes it after that. JSON errors on these routes: `bad_request`, `invalid_grant`, and `invalid_request` are `400`; a database failure is `500` `unavailable`.
 
 ### New accounts
 
@@ -345,6 +345,8 @@ Clients send the session and, when they use the signed URL, all three query para
 
 `Content-Disposition` is `inline` for PNG, JPEG, WebP, and GIF, and `attachment` for everything else, with `filename` and `filename*`.
 
+The download is sent in pieces as the file is read, so the server never holds a whole attachment for one download, and a slow disk holds up that request on the blocking pool, which image decoding shares, and not the runtime's other work. `Content-Length` is the file's size. `Range` is not read on this route: a request that sends one gets the whole file.
+
 ## Device linking
 
 A person's new device and one they already have exchange sealed messages, and the old one hands over an archive of history, through these routes. The server cannot read any of it. Only sessions of the person who made a link can touch it; anyone else, the owner included, gets `404`. Bots are refused. The protocol, limits and what the server keeps are in [`e2ee-text.md`](e2ee-text.md#device-linking) section 5.
@@ -411,7 +413,7 @@ The bot calls the API with `Authorization: Bot <token>`. The prefix is exact. `B
 | Command | Effect |
 | --- | --- |
 | `tinyserver operator status [--json]` | The mode, notice, since, hold, and the number of reports owners put on hold |
-| `tinyserver operator suspend --read-only --notice TEXT` | Reads, signing in and out, `DELETE /v1/me`, and `POST /v1/reports` still work. Every other write is `503 read_only`. On the live socket, `call.join`, `call.offer`, `typing` and the moderation frames get `error {code: "read_only"}`; calls already running go on until they end. |
+| `tinyserver operator suspend --read-only --notice TEXT` | Reads, signing in and out, `DELETE /v1/me`, and `POST /v1/reports` still work. Every other write is `503 read_only`. Signing in makes no member: `POST /v1/auth/join` and the passkey `signup/begin` and `signup/finish` are `503 read_only`, and the provider's callback and the passkey sign-in turn away someone who is not a member with `not_member`, whether or not they carry an invite or sit in a joining group. Reading an encrypted conversation or its handshake log signs no proposal: both serve what is stored, and what is due is signed by the first read after a resume. On the live socket, `call.join`, `call.offer`, `typing` and the moderation frames get `error {code: "read_only"}`; calls already running go on until they end. |
 | `tinyserver operator suspend --offline --notice TEXT` | Only `GET /health` and `GET /v1/status` answer; everything else is `503 suspended`. Open live sockets close with `4010 suspended` at their next session check, within a minute. |
 | `tinyserver operator resume` | Normal again. The notice is cleared. |
 | `tinyserver operator hold [--reason TEXT]` / `release` | A legal hold. Resolved reports stop expiring, and `deploy/tenant/operator.sh` refuses to delete or overwrite the community. The reason is kept in `operator_events` only. |

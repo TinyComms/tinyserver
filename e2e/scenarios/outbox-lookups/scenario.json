@@ -1,0 +1,10 @@
+{
+  "id": "outbox-lookups",
+  "title": "An edit, a delete and an account deletion find their outbox rows through an index instead of reading every row of the last day",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": ["server", "isolated-postgres"],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "database plan evidence against a real Postgres: the plans of five statements, with no request through the server and no released client",
+  "native_client_proof": "no wire field, status or stored row changes and no released client has a screen for it; the behaviour is covered by the test suite"
+}

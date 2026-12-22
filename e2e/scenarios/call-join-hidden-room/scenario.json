@@ -1,0 +1,10 @@
+{
+  "id": "call-join-hidden-room",
+  "title": "A joiner who loses sight of a room while joining its call is refused alone; everyone else stays in the call",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": ["server", "isolated-postgres", "three-people"],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "API integration against a real Postgres, not released-client or native GUI certification",
+  "native_client_proof": "no released client can time this race; it sees the not_found it already handles and a call.left reason it already knows"
+}

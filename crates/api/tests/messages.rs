@@ -1343,6 +1343,334 @@ async fn download_keeps_nosniff_and_no_store() {
     .await;
 }
 
+/// What one read of an attachment file holds, and so one piece of a download: the server's
+/// `CHUNK` in `crates/api/src/e2ee_link.rs`, which the link archive download already reads by.
+const PIECE: usize = 64 * 1024;
+
+#[tokio::test]
+async fn a_download_is_sent_in_pieces_so_no_buffer_holds_the_whole_file() {
+    run(|db| async move {
+        let dir =
+            std::env::temp_dir().join(format!("tinyserver-uploads-pieces-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("upload dir");
+        std::env::set_var("TINYSERVER_UPLOAD_DIR", &dir);
+
+        let owner = first_owner(&db).await;
+        let token = session(&db, &owner.user_id).await;
+        let app = api::router(db.runtime.clone(), None);
+
+        // Three whole pieces and part of a fourth: lowercase letters, so a plain text file.
+        let file: Vec<u8> = (0..4 * PIECE - 100)
+            .map(|index| b'a' + (index % 26) as u8)
+            .collect();
+        let (status, saved) = upload(&app, &token, "long.txt", "text/plain", &file, &[]).await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        assert_eq!(saved["kind"], "file");
+        let id = saved["id"].as_str().expect("id").to_string();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/v1/media/{id}"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers().clone();
+        let mut body = response.into_body();
+        let mut got = Vec::new();
+        let mut pieces = 0;
+        while let Some(frame) = body.frame().await {
+            let piece = frame.expect("a piece").into_data().expect("file bytes");
+            assert!(
+                piece.len() <= PIECE,
+                "one piece held {} of the file's {} bytes: the download was read whole",
+                piece.len(),
+                file.len()
+            );
+            got.extend_from_slice(&piece);
+            pieces += 1;
+        }
+        assert_eq!(got, file, "the pieces are the file, in order");
+        assert!(
+            pieces > 1,
+            "a file of this size comes in more than one piece; it came in {pieces}"
+        );
+        // The pieces do not know how long they are, so the handler says it. Without it the
+        // client would be told to read until the server closes, which is not what it gets today.
+        assert_eq!(
+            header_str(&headers, header::CONTENT_LENGTH),
+            file.len().to_string()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await;
+}
+
+/// A named pipe where an attachment's file is. Opening a pipe returns only when the other end is
+/// open too, so a read or a write there waits for as long as the other end holds it.
+#[cfg(unix)]
+mod slow_disk {
+    use std::io::Read;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// How long the server is kept waiting at its file.
+    pub const HELD: Duration = Duration::from_millis(300);
+
+    /// How often a task on the test's runtime got to run. These tests use a one-thread runtime,
+    /// so it stops counting the moment the runtime's own thread is held by a system call.
+    pub struct Heartbeat {
+        beats: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Heartbeat {
+        pub fn start() -> Self {
+            let beats = Arc::new(AtomicUsize::new(0));
+            let counted = beats.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                }
+            });
+            Heartbeat { beats, task }
+        }
+    }
+
+    impl Drop for Heartbeat {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// What came of holding the server at a file.
+    pub struct Held {
+        /// Whether the runtime ran anything while the server waited.
+        pub ran: bool,
+        /// What the pipe passed on, when the server was the one writing.
+        pub received: Vec<u8>,
+    }
+
+    /// The other end of the pipe, and what it saw.
+    pub struct OtherEnd {
+        finished: tokio::sync::oneshot::Receiver<Held>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl OtherEnd {
+        /// Waits for the thread to let go of the pipe.
+        pub async fn held(self) -> Held {
+            let OtherEnd { finished, thread } = self;
+            let held = finished
+                .await
+                .expect("the thread at the other end of the pipe");
+            thread.join().expect("that thread");
+            held
+        }
+    }
+
+    /// Puts a pipe at `path`, and a thread at its other end: the writing end when the server
+    /// will read the file, the reading end when it will write one. The thread's `open` returns
+    /// once the server has opened its end. It keeps the pipe for `HELD` before passing anything
+    /// on, and notes the heartbeat either side of that.
+    pub fn pipe_at(path: &Path, write: bool, heartbeat: &Heartbeat) -> OtherEnd {
+        let made = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success(), "mkfifo {}", path.display());
+        let path = path.to_path_buf();
+        let beats = heartbeat.beats.clone();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(!write).write(write);
+            let mut end = options
+                .open(&path)
+                .expect("the server opened its end of the pipe");
+            let before = beats.load(Ordering::SeqCst);
+            std::thread::sleep(HELD);
+            let ran = beats.load(Ordering::SeqCst) > before;
+            let mut received = Vec::new();
+            if !write {
+                end.read_to_end(&mut received)
+                    .expect("what the server wrote");
+            }
+            let _ = done.send(Held { ran, received });
+        });
+        OtherEnd { finished, thread }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_download_waiting_at_its_file_leaves_the_runtime_running() {
+    use std::time::Duration;
+
+    use slow_disk::Heartbeat;
+
+    run(|db| async move {
+        let dir = std::env::temp_dir().join(format!(
+            "tinyserver-uploads-slow-read-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("upload dir");
+        std::env::set_var("TINYSERVER_UPLOAD_DIR", &dir);
+
+        let owner = first_owner(&db).await;
+        let token = session(&db, &owner.user_id).await;
+        let app = api::router(db.runtime.clone(), None);
+        let (status, saved) =
+            upload(&app, &token, "notes.txt", "text/plain", b"hello notes", &[]).await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        let id = saved["id"].as_str().expect("id").to_string();
+
+        // The file becomes a pipe nobody writes to, so reading it waits.
+        let path = dir.join(&id);
+        std::fs::remove_file(&path).expect("the stored file");
+        let heartbeat = Heartbeat::start();
+        let other_end = slow_disk::pipe_at(&path, true, &heartbeat);
+
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/media/{id}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("request");
+        let response = app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let held = match tokio::time::timeout(Duration::from_secs(30), other_end.held()).await {
+            Ok(held) => held,
+            Err(_) => {
+                // The server never opened the pipe, so the thread at the other end is still
+                // waiting in its own open. Take the reading end here so that it lets go.
+                let _ = std::fs::OpenOptions::new().read(true).open(&path);
+                panic!("the download never opened its file");
+            }
+        };
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            bytes.is_empty(),
+            "nothing was written into the pipe: {} bytes",
+            bytes.len()
+        );
+        assert!(
+            held.ran,
+            "nothing else ran for the {} ms the download waited at its file: the read was on the runtime's own thread",
+            slow_disk::HELD.as_millis()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn an_upload_waiting_at_its_file_leaves_the_runtime_running() {
+    use std::time::Duration;
+
+    use common::sealed;
+    use slow_disk::Heartbeat;
+
+    run(|db| async move {
+        let dir = std::env::temp_dir().join(format!(
+            "tinyserver-uploads-slow-write-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("upload dir");
+        std::env::set_var("TINYSERVER_UPLOAD_DIR", &dir);
+
+        let owner = first_owner(&db).await;
+        let token = session(&db, &owner.user_id).await;
+        let app = api::router(db.runtime.clone(), None);
+
+        // A sealed upload names its own id, so the file's path is known before the upload: a
+        // pipe nobody reads from, so writing it waits. More than a pipe holds.
+        let id = "0f0e0d0c-0b0a-4908-8706-050403020100";
+        let plain = vec![0x5a; 3 * 1024 * 1024 + 1000];
+        let blob = sealed::seal(&[7; 32], b"", &plain);
+        let path = dir.join(id);
+        let heartbeat = Heartbeat::start();
+        let other_end = slow_disk::pipe_at(&path, false, &heartbeat);
+
+        let body = multipart(
+            "sealed",
+            "application/octet-stream",
+            &blob,
+            &[("sealed", "1"), ("id", id)],
+        );
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/media")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "multipart/form-data; boundary=TinyBoundary")
+            .body(Body::from(body))
+            .expect("request");
+        let response = app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let held = match tokio::time::timeout(Duration::from_secs(30), other_end.held()).await {
+            Ok(held) => held,
+            Err(_) => {
+                // The server never opened the pipe, so the thread at the other end is still
+                // waiting in its own open. Take the writing end here so that it lets go.
+                let _ = std::fs::OpenOptions::new().write(true).open(&path);
+                panic!("the upload never opened its file");
+            }
+        };
+
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            held.received, blob,
+            "the pipe was to pass the sealed bytes on as they came"
+        );
+        assert!(
+            held.ran,
+            "nothing else ran for the {} ms the upload waited at its file: the write was on the runtime's own thread",
+            slow_disk::HELD.as_millis()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_bad_hmac_is_refused() {
     run(|db| async move {

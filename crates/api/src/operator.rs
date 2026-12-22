@@ -3,7 +3,10 @@
 //! * `offline`: only `GET /health` and `GET /v1/status` answer. Everything else, the live
 //!   socket included, is `503 {"error":"suspended"}` with the notice.
 //! * `read_only`: reads go through. Of the writes, only signing in and out, deleting one's own
-//!   account and filing an abuse report do; the rest are `503 {"error":"read_only"}`.
+//!   account and filing an abuse report do; the rest are `503 {"error":"read_only"}`. Signing
+//!   in makes no member: sign-up with an invite is refused here, and the provider's callback and
+//!   the passkey sign-in leave the invite out. A read that would sign something asks
+//!   [`Operator::writes_allowed`] first, so it serves only what is stored.
 //!
 //! The state is read from the database at most every `TINYSERVER_OPERATOR_REFRESH_MS`
 //! (2000 by default, `0` for every request), so a change reaches every request within that.
@@ -76,6 +79,12 @@ impl Operator {
                 Arc::clone(&self.lock().state)
             }
         }
+    }
+
+    /// False while the community is suspended. The gate goes by method and path; a `GET` that
+    /// would sign a proposal, or a sign-in that would make a member, asks this and does neither.
+    pub async fn writes_allowed(&self) -> bool {
+        self.current().await.mode == Mode::Normal
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Cached> {
@@ -155,12 +164,38 @@ fn read_only_allows(method: &Method, path: &str) -> bool {
         return true;
     }
     match *method {
-        // Signing in, and the provider's back-channel logout.
-        Method::POST => path.starts_with("/v1/auth/") || path == "/v1/reports",
+        // Signing in and out, and the provider's back-channel logout.
+        Method::POST => sign_in_stays_open(path) || path == "/v1/reports",
         // Signing out here or everywhere, and deleting one's own account.
         Method::DELETE => matches!(path, "/v1/session" | "/v1/sessions" | "/v1/me"),
         _ => false,
     }
+}
+
+/// The `POST` routes of `/v1/auth/` that stay open under `read_only`. Sign-up with an invite
+/// (`passkey/signup/begin`, `passkey/signup/finish`) and the sign-up link a provider makes for
+/// one (`join`) are not here: they make a member, and a suspended community takes none. A route
+/// added under `/v1/auth/` later is refused until it is listed here.
+fn sign_in_stays_open(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/auth/start"
+            | "/v1/auth/token"
+            | "/v1/auth/backchannel-logout"
+            | "/v1/auth/device-handoff"
+            | "/v1/auth/device-handoff/redeem"
+            | "/v1/auth/passkey/login/begin"
+            | "/v1/auth/passkey/login/finish"
+            | "/v1/auth/passkey/recover/begin"
+            | "/v1/auth/passkey/recover/finish"
+            | "/v1/auth/passkey/claim/peek"
+            | "/v1/auth/passkey/claim/begin"
+            | "/v1/auth/passkey/claim/finish"
+            | "/v1/auth/passkey/upgrade/begin"
+            | "/v1/auth/passkey/upgrade/finish"
+            | "/v1/auth/passkey/upgrade/continue"
+            | "/v1/auth/passkey/continue"
+    )
 }
 
 /// What the live socket refuses while read-only: anything that writes or speaks.
@@ -202,6 +237,42 @@ mod tests {
         assert!(!read_only_allows(&Method::POST, "/v1/invites"));
         assert!(!read_only_allows(&Method::PUT, "/v1/layout"));
         assert!(!read_only_allows(&Method::DELETE, "/v1/rooms/x"));
+    }
+
+    #[test]
+    fn read_only_signs_people_in_but_lets_nobody_join() {
+        // Sign-up with an invite, and the sign-up link a provider makes for one, are writes.
+        for path in [
+            "/v1/auth/passkey/signup/begin",
+            "/v1/auth/passkey/signup/finish",
+            "/v1/auth/join",
+        ] {
+            assert!(!read_only_allows(&Method::POST, path), "{path}");
+        }
+        // Every other sign-in route stays open, and an unknown one under `/v1/auth/` does not.
+        for path in [
+            "/v1/auth/start",
+            "/v1/auth/token",
+            "/v1/auth/backchannel-logout",
+            "/v1/auth/device-handoff",
+            "/v1/auth/device-handoff/redeem",
+            "/v1/auth/passkey/login/begin",
+            "/v1/auth/passkey/login/finish",
+            "/v1/auth/passkey/recover/begin",
+            "/v1/auth/passkey/recover/finish",
+            "/v1/auth/passkey/claim/peek",
+            "/v1/auth/passkey/claim/begin",
+            "/v1/auth/passkey/claim/finish",
+            "/v1/auth/passkey/upgrade/begin",
+            "/v1/auth/passkey/upgrade/finish",
+            "/v1/auth/passkey/upgrade/continue",
+            "/v1/auth/passkey/continue",
+        ] {
+            assert!(read_only_allows(&Method::POST, path), "{path}");
+        }
+        assert!(!read_only_allows(&Method::POST, "/v1/auth/made-up-later"));
+        // The provider's callback is a read the gate lets through: it makes no member by itself.
+        assert!(read_only_allows(&Method::GET, "/v1/auth/callback"));
     }
 
     #[test]

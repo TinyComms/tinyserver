@@ -46,6 +46,7 @@ use crate::auth::{
 };
 use crate::community::{caller, lift, ApiError};
 use crate::oidc::{ConfigError, SignIn};
+use crate::operator::Operator;
 use crate::session::bearer;
 
 /// The provider id passkeys go by in `GET /v1/auth/config` and `POST /v1/auth/start`.
@@ -439,8 +440,14 @@ fn exclusions(ids: Vec<Vec<u8>>) -> Option<Vec<CredentialID>> {
 }
 
 /// Ends a sign-in: spends the pending state and sends tinyclient its one-time code, or the
-/// reason it was refused, as the OIDC callback does.
-async fn hand_back(pool: &PgPool, state: &str, subject: &str) -> Result<Json<Redirect>, Failure> {
+/// reason it was refused, as the OIDC callback does. A suspended community signs a member in
+/// and makes none: the invite is left out, so someone who is not a member is turned away.
+async fn hand_back(
+    pool: &PgPool,
+    operator: &Operator,
+    state: &str,
+    subject: &str,
+) -> Result<Json<Redirect>, Failure> {
     let pending = db::take_pending(pool, state)
         .await
         .map_err(|error| logged(error, "pending sign-in not read"))?
@@ -457,14 +464,12 @@ async fn hand_back(pool: &PgPool, state: &str, subject: &str) -> Result<Json<Red
             .map(|redirect| Json(Redirect { redirect }))
             .ok_or_else(unavailable)
     };
-    let signed_in = match db::sign_in(
-        pool,
-        &profile,
-        pending.invite_hash.as_deref(),
-        db::Groups::default(),
-    )
-    .await
-    {
+    let invite = if operator.writes_allowed().await {
+        pending.invite_hash.as_deref()
+    } else {
+        None
+    };
+    let signed_in = match db::sign_in(pool, &profile, invite, db::Groups::default()).await {
         Ok(signed_in) => signed_in,
         Err(AuthError::NotMember) => {
             tracing::info!("sign-in refused: not a member");
@@ -540,6 +545,7 @@ async fn login_begin(
 async fn login_finish(
     State(pool): State<PgPool>,
     Extension(sign_in): Extension<SignIn>,
+    Extension(operator): Extension<Operator>,
     body: Result<Json<LoginFinish>, JsonRejection>,
 ) -> Result<Json<Redirect>, Failure> {
     let passkeys = sign_in.passkeys();
@@ -600,7 +606,7 @@ async fn login_finish(
     )
     .await
     .map_err(failed)?;
-    hand_back(&pool, &body.state, &found.subject).await
+    hand_back(&pool, &operator, &body.state, &found.subject).await
 }
 
 // Sign-up with an invite.
@@ -701,12 +707,13 @@ async fn signup_finish(
 /// The step after a passkey is made and its recovery codes are shown: tinyclient gets its code.
 async fn continue_sign_in(
     State(pool): State<PgPool>,
+    Extension(operator): Extension<Operator>,
     body: Result<Json<ContinueBody>, JsonRejection>,
 ) -> Result<Json<Redirect>, Failure> {
     let Json(body) = body.map_err(|_| bad("invalid"))?;
     let ceremony = spend(&pool, "continue", &body.cont, Some(&body.state)).await?;
     let subject = ceremony.subject.ok_or_else(|| bad("expired"))?;
-    hand_back(&pool, &body.state, &subject).await
+    hand_back(&pool, &operator, &body.state, &subject).await
 }
 
 // A recovery code, when every passkey is lost.

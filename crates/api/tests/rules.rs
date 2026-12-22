@@ -127,6 +127,11 @@ async fn the_sweep_deletes_expired_rows_and_keeps_accepted_invites() {
             "INSERT INTO auth_codes (code_hash, user_id, client_challenge, issuer, expires_at) VALUES
                  (sha256('c-expired'::bytea), $1::uuid, 'c', 'i', now() - interval '1 second'),
                  (sha256('c-live'::bytea), $1::uuid, 'c', 'i', now() + interval '1 minute')",
+            // A back-channel logout token past its window goes too. It is not counted: the
+            // row is a hash the server made, not one a person made.
+            "INSERT INTO auth_logout_tokens (jti_hash, expires_at) VALUES
+                 (sha256('l-expired'::bytea), now() - interval '1 second'),
+                 (sha256('l-live'::bytea), now() + interval '1 minute')",
         ];
         for statement in arrange {
             sqlx::query(statement)
@@ -151,18 +156,19 @@ async fn the_sweep_deletes_expired_rows_and_keeps_accepted_invites() {
                 transfer_blobs: 0,
             }
         );
-        let left: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        let left: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM sessions),
                     (SELECT count(*) FROM invites),
                     (SELECT count(*) FROM idempotency_keys),
                     (SELECT count(*) FROM auth_pending),
-                    (SELECT count(*) FROM auth_codes)",
+                    (SELECT count(*) FROM auth_codes),
+                    (SELECT count(*) FROM auth_logout_tokens)",
         )
         .fetch_one(&db.owner)
         .await
         .expect("counts");
         // The owner's own invite, accepted by first_owner, is kept too.
-        assert_eq!(left, (1, 3, 1, 1, 1));
+        assert_eq!(left, (1, 3, 1, 1, 1, 1));
         let accepted: i64 =
             sqlx::query_scalar("SELECT count(*) FROM invites WHERE accepted_at IS NOT NULL")
                 .fetch_one(&db.owner)

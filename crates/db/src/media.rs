@@ -15,17 +15,20 @@ use crate::messages::MessageError;
 
 const MAX_EDGE: u64 = 16_384;
 const MAX_PIXELS: u64 = 40_000_000;
-/// A server icon or an avatar is shown small. A source this size decodes to 16 MiB of RGBA.
+/// A server icon or an avatar is shown small. A source this size decodes to 16 MiB of RGBA, or
+/// 32 MiB of 16-bit RGBA.
 const ICON_MAX_PIXELS: u64 = 4_000_000;
 const MAX_GIF_FRAMES: u64 = 500;
+/// The most a decode may hold, at the bytes a pixel of its color type really takes. The count
+/// comes from the decoder: 16-bit RGBA is 8 bytes a pixel, not the 4 of `Rgba8`.
 const MAX_RGBA: u64 = 256 * 1024 * 1024;
 const MAX_ASPECT: u64 = 50;
 const MAX_ZIP_ENTRIES: usize = 1024;
 const MAX_ZIP_UNCOMPRESSED: u64 = 200 * 1024 * 1024;
 
-/// How many images the whole process decodes at once. One decode may hold `MAX_PIXELS` of RGBA
-/// and the re-encoded copy, so uploads that arrive together take turns instead of adding up to
-/// more memory than the container has.
+/// How many images the whole process decodes at once. One decode may hold `MAX_RGBA` of decoded
+/// pixels and, while a 16-bit PNG is re-encoded, as much again, so uploads that arrive together
+/// take turns instead of adding up to more memory than the container has.
 const DECODES_AT_ONCE: usize = 2;
 static DECODES: Semaphore = Semaphore::const_new(DECODES_AT_ONCE);
 
@@ -219,15 +222,15 @@ pub fn rewrite_raster(bytes: &[u8], mime: &str) -> Result<Rewritten, MessageErro
         let (width, height) = gif_check_caps(bytes)?;
         rewrite_gif(bytes, width, height, kind)
     } else {
-        let (width, height) = header_dimensions(bytes, format)?;
-        reject_caps(width, height, 1)?;
+        let (width, height, bytes_per_pixel) = header_shape(bytes, format)?;
+        reject_caps(width, height, 1, bytes_per_pixel)?;
         rewrite_still(bytes, format, mime, kind)
     }
 }
 
 /// Header only. The same refusal `reject_caps` gives an image with too many pixels.
 fn reject_icon_caps(bytes: &[u8], mime: &str) -> Result<(), MessageError> {
-    let (width, height) = header_dimensions(bytes, format_of(mime)?)?;
+    let (width, height, _) = header_shape(bytes, format_of(mime)?)?;
     if u64::from(width).saturating_mul(u64::from(height)) > ICON_MAX_PIXELS {
         return Err(MessageError::UnsupportedMedia);
     }
@@ -252,24 +255,37 @@ fn kind_of_raster(mime: &str) -> Result<&'static str, MessageError> {
     }
 }
 
-fn header_dimensions(bytes: &[u8], format: ImageFormat) -> Result<(u32, u32), MessageError> {
+/// Header only: width, height, and the bytes `image` holds for one decoded pixel of this image.
+/// That is the decoder's own color type, so a 16-bit RGBA PNG counts 8 bytes and not the 4 of
+/// `Rgba8`.
+fn header_shape(bytes: &[u8], format: ImageFormat) -> Result<(u32, u32, u64), MessageError> {
     let cursor = Cursor::new(bytes);
-    let dims = match format {
-        ImageFormat::Png => PngDecoder::new(cursor)
-            .map_err(|_| MessageError::UnsupportedMedia)?
-            .dimensions(),
-        ImageFormat::Jpeg => JpegDecoder::new(cursor)
-            .map_err(|_| MessageError::UnsupportedMedia)?
-            .dimensions(),
-        ImageFormat::WebP => WebPDecoder::new(cursor)
-            .map_err(|_| MessageError::UnsupportedMedia)?
-            .dimensions(),
-        _ => return Err(MessageError::UnsupportedMedia),
-    };
-    Ok(dims)
+    match format {
+        ImageFormat::Png => decoded_shape(PngDecoder::new(cursor)),
+        ImageFormat::Jpeg => decoded_shape(JpegDecoder::new(cursor)),
+        ImageFormat::WebP => decoded_shape(WebPDecoder::new(cursor)),
+        _ => Err(MessageError::UnsupportedMedia),
+    }
 }
 
-fn reject_caps(width: u32, height: u32, frames: u32) -> Result<(), MessageError> {
+/// A decoder that has read its header: its dimensions and the bytes a decoded pixel takes.
+fn decoded_shape<D: ImageDecoder>(
+    decoder: image::ImageResult<D>,
+) -> Result<(u32, u32, u64), MessageError> {
+    let decoder = decoder.map_err(|_| MessageError::UnsupportedMedia)?;
+    let (width, height) = decoder.dimensions();
+    let bytes_per_pixel = u64::from(decoder.color_type().bytes_per_pixel());
+    Ok((width, height, bytes_per_pixel))
+}
+
+/// `bytes_per_pixel` is what the decode really holds for a pixel, so `MAX_RGBA` is the decoded
+/// buffer's size and not four times the pixel count.
+fn reject_caps(
+    width: u32,
+    height: u32,
+    frames: u32,
+    bytes_per_pixel: u64,
+) -> Result<(), MessageError> {
     let width = u64::from(width);
     let height = u64::from(height);
     let frames = u64::from(frames);
@@ -286,7 +302,7 @@ fn reject_caps(width: u32, height: u32, frames: u32) -> Result<(), MessageError>
     if pixels > MAX_PIXELS {
         return Err(MessageError::UnsupportedMedia);
     }
-    if pixels.saturating_mul(4) > MAX_RGBA {
+    if pixels.saturating_mul(bytes_per_pixel) > MAX_RGBA {
         return Err(MessageError::UnsupportedMedia);
     }
     let long = width.max(height);
@@ -311,6 +327,8 @@ fn gif_check_caps(bytes: &[u8]) -> Result<(u32, u32), MessageError> {
         .map_err(|_| MessageError::UnsupportedMedia)?;
     let screen_w = u32::from(decoder.width());
     let screen_h = u32::from(decoder.height());
+    // A decoded GIF frame is `Rgba8`.
+    let frame_bytes_per_pixel = u64::from(image::ColorType::Rgba8.bytes_per_pixel());
     let mut max_w = screen_w;
     let mut max_h = screen_h;
     let mut frames = 0u32;
@@ -320,7 +338,7 @@ fn gif_check_caps(bytes: &[u8]) -> Result<(u32, u32), MessageError> {
                 max_w = max_w.max(u32::from(frame.width));
                 max_h = max_h.max(u32::from(frame.height));
                 frames = frames.saturating_add(1);
-                reject_caps(max_w, max_h, frames)?;
+                reject_caps(max_w, max_h, frames, frame_bytes_per_pixel)?;
             }
             Ok(None) => break,
             Err(_) => return Err(MessageError::UnsupportedMedia),
@@ -340,7 +358,12 @@ fn rewrite_still(
 ) -> Result<Rewritten, MessageError> {
     let img = image::load_from_memory_with_format(bytes, format)
         .map_err(|_| MessageError::UnsupportedMedia)?;
-    reject_caps(img.width(), img.height(), 1)?;
+    reject_caps(
+        img.width(),
+        img.height(),
+        1,
+        u64::from(img.color().bytes_per_pixel()),
+    )?;
     let width = i32::try_from(img.width()).map_err(|_| MessageError::UnsupportedMedia)?;
     let height = i32::try_from(img.height()).map_err(|_| MessageError::UnsupportedMedia)?;
     let mut out = Cursor::new(Vec::new());
@@ -1430,6 +1453,21 @@ mod tests {
         out.into_inner()
     }
 
+    /// A solid 16-bit RGBA PNG, encoded as fast as `image` can: the over-budget one is 288 MB of
+    /// pixels before deflate. Decoded, `image` holds 8 bytes for each of its pixels.
+    fn solid_png16(width: u32, height: u32) -> Vec<u8> {
+        let image = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(width, height);
+        let mut out = Vec::new();
+        image
+            .write_with_encoder(image::codecs::png::PngEncoder::new_with_quality(
+                &mut out,
+                image::codecs::png::CompressionType::Fast,
+                image::codecs::png::FilterType::NoFilter,
+            ))
+            .expect("16-bit png");
+        out
+    }
+
     #[tokio::test]
     async fn an_icon_over_four_megapixels_is_refused_from_its_header() {
         // Cut off where the pixels begin: the signature, IHDR, and the start of the first IDAT.
@@ -1459,6 +1497,60 @@ mod tests {
         drop(turns);
         let got = super::prepare_icon(&small).await.expect("four megapixels");
         assert_eq!((got.width, got.height), (2000, 2000));
+    }
+
+    /// 6000×6000 is 36 M pixels, inside the 40 M pixel cap. As 16-bit RGBA that decodes to
+    /// 36 M × 8 = 288,000,000 bytes, outside the 256 MiB byte cap. The caps counted 4 bytes a
+    /// pixel, 144,000,000, and let the image through to a full decode and a re-encode.
+    #[test]
+    fn a_16_bit_png_over_the_byte_budget_is_refused_from_its_header() {
+        // Prove the fixture before the refusal is asked for.
+        let bytes = solid_png16(6000, 6000);
+        assert_eq!(
+            (bytes[24], bytes[25]),
+            (16, 6),
+            "fixture must say bit depth 16 and colour type 6 (RGBA) in its IHDR"
+        );
+        assert!(
+            bytes.len() < 8 * 1024 * 1024,
+            "fixture is {} bytes on the wire; the default image cap is 8 MiB",
+            bytes.len()
+        );
+        let small = solid_png16(2000, 2000);
+        let decoded = image::load_from_memory(&small).expect("the fixture decodes");
+        assert!(
+            matches!(&decoded, image::DynamicImage::ImageRgba16(_)),
+            "image must decode 16-bit RGBA to Rgba16, not Rgba8"
+        );
+        let pixels: u64 = 6000 * 6000;
+        let bytes_per_pixel = u64::from(decoded.color().bytes_per_pixel());
+        assert!(
+            pixels <= super::MAX_PIXELS && pixels * bytes_per_pixel > super::MAX_RGBA,
+            "fixture must be inside the pixel cap and outside the byte cap"
+        );
+        // A 16-bit image inside the byte cap is a message image like any other.
+        let got = rewrite_raster(&small, "image/png").expect("a 16-bit message image");
+        assert_eq!((got.width, got.height), (2000, 2000));
+
+        // The big one is refused from its header, with the error `POST /v1/media` answers 415,
+        // and in no time: no pixel was decoded.
+        let started = std::time::Instant::now();
+        let result = rewrite_raster(&bytes, "image/png");
+        let took = started.elapsed();
+        match result {
+            Err(MessageError::UnsupportedMedia) => {}
+            Ok(rewritten) => panic!(
+                "a 6000×6000 16-bit RGBA PNG, {} bytes decoded, was rewritten to {}×{}",
+                pixels * bytes_per_pixel,
+                rewritten.width,
+                rewritten.height
+            ),
+            Err(other) => panic!("refused as {other:?}, not unsupported_media"),
+        }
+        assert!(
+            took.as_millis() < 200,
+            "must refuse from IHDR, before a decode, took {took:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
