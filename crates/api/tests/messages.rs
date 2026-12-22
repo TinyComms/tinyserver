@@ -560,6 +560,177 @@ async fn a_private_channels_events_reach_only_members_who_can_view_it() {
     .await;
 }
 
+/// How often a PL/pgSQL function has run in this database. Postgres counts them only for a
+/// session that asked for it (`track_functions`), and keeps a session's counts to itself until
+/// it flushes them, so the session that made the calls runs `pg_stat_force_next_flush` first.
+async fn function_calls(pool: &sqlx::PgPool, function: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT calls FROM pg_stat_user_functions WHERE funcid = to_regprocedure($1::text)",
+    )
+    .bind(function)
+    .fetch_optional(pool)
+    .await
+    .expect("function statistics")
+    .unwrap_or(0)
+}
+
+/// Who sees a typing frame is decided as before: every other member in a channel everyone can
+/// view, the members who can view a restricted channel, the other person in a direct. What
+/// must change is the cost (issue #99, SF-6): a frame in a channel everyone can view evaluated
+/// the channel permission function once per member of the community. The calls are counted with
+/// Postgres's own function statistics, on one connection of the runtime role whose counts are
+/// flushed before they are read. `app_open_conversation` checks the sender's view and speak with
+/// that function, so a frame costs two calls and no more, whatever the community's size.
+#[tokio::test]
+async fn a_typing_frame_in_a_channel_everyone_can_view_costs_no_permission_lookup_per_member() {
+    run(|db| async move {
+        const PERMISSIONS: &str = "public.app_channel_perms_of(uuid, uuid)";
+        const AUDIENCE: &str = "public.app_typing_recipients(uuid)";
+
+        let owner = first_owner(&db).await;
+        let owner_token = session(&db, &owner.user_id).await;
+        let mut members = Vec::new();
+        for n in 0..6 {
+            members.push(join(&db, &owner, &format!("member{n}@tinyserver.test"), "member").await);
+        }
+        let (typer, _) = &members[0];
+        let app = api::router(db.runtime.clone(), None);
+
+        // A channel everyone can view, and one only the owner and the role Crew can.
+        let (_, roles) = Call::new(Method::GET, "/v1/roles")
+            .token(&owner_token)
+            .send(&app)
+            .await;
+        let everyone = roles
+            .as_array()
+            .expect("roles")
+            .iter()
+            .find(|role| role["name"] == "@everyone")
+            .and_then(|role| role["id"].as_str())
+            .expect("@everyone")
+            .to_string();
+        let (status, crew) = Call::new(Method::POST, "/v1/roles")
+            .token(&owner_token)
+            .json(json!({"name": "Crew", "permissions": 0, "color": "#22c55e"}))
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{crew}");
+        let crew = crew["id"].as_str().expect("crew id").to_string();
+        let (status, given) =
+            Call::new(Method::PUT, &format!("/v1/members/{}/roles", typer.user_id))
+                .token(&owner_token)
+                .json(json!({ "role_ids": [crew] }))
+                .send(&app)
+                .await;
+        assert_eq!(status, StatusCode::OK, "{given}");
+        let mut channels = Vec::new();
+        for name in ["square", "staff"] {
+            let (status, channel) = Call::new(Method::POST, "/v1/channels")
+                .token(&owner_token)
+                .json(json!({ "name": name }))
+                .send(&app)
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{channel}");
+            channels.push(channel["id"].as_str().expect("channel id").to_string());
+        }
+        let (square, staff) = (channels[0].clone(), channels[1].clone());
+        for (role, allow, deny) in [(&everyone, 0, 1), (&crew, 1, 0)] {
+            let (status, put) = Call::new(
+                Method::PUT,
+                &format!("/v1/channels/{staff}/overrides/{role}"),
+            )
+            .token(&owner_token)
+            .json(json!({"allow": allow, "deny": deny}))
+            .send(&app)
+            .await;
+            assert_eq!(status, StatusCode::OK, "{put}");
+        }
+
+        // One connection of the runtime role, which counts calls to functions written in
+        // PL/pgSQL from here on.
+        let tracked = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(db.runtime.connect_options().as_ref().clone())
+            .await
+            .expect("one runtime connection");
+        sqlx::query("SET track_functions = 'pl'")
+            .execute(&tracked)
+            .await
+            .expect("count function calls");
+        sqlx::query("SELECT pg_stat_force_next_flush()")
+            .execute(&tracked)
+            .await
+            .expect("flush");
+        let before = (
+            function_calls(&db.owner, PERMISSIONS).await,
+            function_calls(&db.owner, AUDIENCE).await,
+        );
+
+        let mut public = db::typing_recipients(&tracked, typer, &square)
+            .await
+            .expect("typing recipients");
+
+        // The counts are read back once that connection has flushed them.
+        let mut counted = (0, 0);
+        for _ in 0..40 {
+            sqlx::query("SELECT pg_stat_force_next_flush()")
+                .execute(&tracked)
+                .await
+                .expect("flush");
+            counted = (
+                function_calls(&db.owner, PERMISSIONS).await - before.0,
+                function_calls(&db.owner, AUDIENCE).await - before.1,
+            );
+            if counted.1 == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            counted.1, 1,
+            "Postgres did not count the frame, so nothing was measured"
+        );
+        assert_eq!(
+            counted.0, 2,
+            "one typing frame evaluated the channel permission function {} times",
+            counted.0
+        );
+
+        // The audience is the same set as before in each kind of conversation.
+        let mut others: Vec<String> = std::iter::once(owner.user_id.clone())
+            .chain(
+                members[1..]
+                    .iter()
+                    .map(|(caller, _)| caller.user_id.clone()),
+            )
+            .collect();
+        others.sort();
+        public.sort();
+        assert_eq!(public, others);
+
+        let mut viewers = db::typing_recipients(&tracked, &owner, &staff)
+            .await
+            .expect("typing recipients in the restricted channel");
+        viewers.sort();
+        assert_eq!(viewers, vec![members[0].0.user_id.clone()]);
+        let barred = db::typing_recipients(&tracked, &members[1].0, &staff).await;
+        assert!(
+            matches!(barred, Err(db::MessageError::NotFound)),
+            "{barred:?}"
+        );
+
+        let (direct, _) = db::open_direct(&db.runtime, typer, &members[1].0.user_id, false)
+            .await
+            .expect("direct");
+        let peer =
+            db::typing_recipients(&tracked, typer, direct["id"].as_str().expect("direct id"))
+                .await
+                .expect("typing recipients in the direct");
+        assert_eq!(peer, vec![members[1].0.user_id.clone()]);
+    })
+    .await;
+}
+
 /// A channel read tells the reader's own sockets, so their other devices clear the count,
 /// and nobody else hears it. A second read of the same message emits nothing.
 #[tokio::test]
