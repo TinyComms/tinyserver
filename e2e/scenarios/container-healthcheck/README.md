@@ -9,8 +9,8 @@ container: it reads the compose files as text and talks to a listener on loopbac
 
 The driver runs these tests by name, each on its own, with `cargo test --locked -p tinyserver`
 (the crate in `crates/server`). A `--test` target is given the bare name of its test, as the test
-binary knows it; the binary's unit tests are `tests::<name>`. The list below names them as
-nextest does:
+binary knows it; the binary's unit tests are `tests::<name>`. The list below names a test of a file
+with the file in front (`deploy_compose::…`); nextest shows that name with the crate before it:
 
 - `deploy_compose::the_server_has_a_health_check_and_the_tunnel_waits_for_it` reads
   `deploy/compose.yml` and `deploy/compose.passkey.yml`. The server service has a `healthcheck`

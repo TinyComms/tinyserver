@@ -273,8 +273,9 @@ The release that moved the database owner password out of the serving container 
 
 ## Health check
 
-The `tinyserver` container has a health check: every 30 seconds Compose runs `tinyserver health`
-inside it, which asks `GET /health` and exits 0 on `200`. It asks on the socket `BIND` names, and
+The `tinyserver` container has a health check: every 30 seconds Docker Engine runs `tinyserver health`
+inside it, every 5 seconds while the container is starting on Engine 27 and later, which asks
+`GET /health` and exits 0 on `200`. It asks on the socket `BIND` names, and
 on the loopback when `BIND` names every interface, as the `0.0.0.0:8080` of `compose.yml` does:
 the server binds every interface for the tunnel, and only an address can be asked. The container
 is unhealthy after three failures in a row, `docker compose ps` shows it, and the tunnel starts
@@ -289,11 +290,14 @@ leaves the tunnel created and not started, and nothing starts it later, not even
 answers after all: run `docker compose up -d` again then. `deploy/release-cut.sh` runs the same
 `up`, so a start that fails this way ends the deploy with the new tree in place and no tunnel.
 
-**A server that exits while starting is not that case.** When its sign-in provider stays
-unreachable, `sign_in` gives up after its 13 tries, the process exits, and `restart: unless-stopped`
-starts it again. Each start begins the check anew, and `up -d` waits through the restarts without
-failing, until one start answers or somebody interrupts it. In `deploy/release-cut.sh` that is a
-visit that does not return: interrupt it, see to the provider, and run `docker compose up -d` again.
+**A server that exits while starting can end either way.** When its sign-in provider stays
+unreachable, `sign_in` gives up after its tries, the process exits, and `restart: unless-stopped`
+starts it again. Each start begins the check anew, and while the server is down the container
+counts as unhealthy: `up -d` may fail with the same message and the same end state as above, or it
+may wait through the restarts, until one start answers or somebody interrupts it. In
+`deploy/release-cut.sh` the first is a failed deploy with the new tree in place and no tunnel, and
+the second a visit that does not return. Either way: see to the provider, then run
+`docker compose up -d` again.
 
 The start period is 340 seconds because the server does not listen until it has reached its
 sign-in provider, and it keeps trying one that is not ready: 13 tries, each allowed 20 seconds,

@@ -19,9 +19,9 @@ run() {
     cat "$log"
     # Cargo succeeds with no matching tests. That is not evidence. Require the named test to have
     # actually completed.
-    grep -Fq "running 1 test" "$log"
-    grep -Fq "test $name ... ok" "$log"
-    grep -Fq 'test result: ok. 1 passed; 0 failed;' "$log"
+    grep -Fq "running 1 test" "$log" || { echo "FAIL: not exactly one test ran for $target $name" >&2; return 1; }
+    grep -Fq "test $name ... ok" "$log" || { echo "FAIL: $target $name did not pass" >&2; return 1; }
+    grep -Fq 'test result: ok. 1 passed; 0 failed;' "$log" || { echo "FAIL: the result line of $target $name is missing" >&2; return 1; }
 }
 run test deploy_compose the_server_has_a_health_check_and_the_tunnel_waits_for_it
 run test deploy_compose the_stand_in_for_the_server_brings_a_health_check_that_passes

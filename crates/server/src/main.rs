@@ -560,8 +560,9 @@ async fn serve() -> anyhow::Result<()> {
 }
 
 /// The OIDC providers from the environment, discovered. A provider that cannot be reached is
-/// tried 13 times, 5 seconds apart and each within 20 seconds, since it may be starting next to
-/// this server: 320 seconds at the most (`DISCOVERY_TRIES`, `DISCOVERY_PAUSE`, `PROVIDER_TIMEOUT`).
+/// tried once and then `DISCOVERY_TRIES` times more (12), 5 seconds apart and each within 20
+/// seconds, since it may be starting next to this server: 320 seconds at the most
+/// (`DISCOVERY_TRIES`, `DISCOVERY_PAUSE`, `PROVIDER_TIMEOUT`).
 /// A wrong issuer or setting stops the start at once.
 async fn sign_in() -> anyhow::Result<api::SignIn> {
     let session_days = match env_var("TINYSERVER_SESSION_MAX_DAYS") {
@@ -1195,9 +1196,12 @@ mod tests {
             std::net::TcpListener::bind("127.0.0.1:0").expect("a listener on the loopback");
         let address = listener.local_addr().expect("the listener's address");
         drop(listener);
+        let refused = probe(address, Duration::from_secs(3));
+        let said = refused.as_ref().map_err(|error| format!("{error:#}"));
         assert!(
-            probe(address, Duration::from_secs(3)).is_err(),
-            "nothing listens there yet"
+            said.as_deref()
+                .is_ok_and(|said| said.starts_with(&format!("connect {address}"))),
+            "the failure says that the connect did not succeed: {said:?}"
         );
     }
 
