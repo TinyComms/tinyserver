@@ -1196,12 +1196,13 @@ mod tests {
             std::net::TcpListener::bind("127.0.0.1:0").expect("a listener on the loopback");
         let address = listener.local_addr().expect("the listener's address");
         drop(listener);
-        let refused = probe(address, Duration::from_secs(3));
-        let said = refused.as_ref().map_err(|error| format!("{error:#}"));
+        let refused = match probe(address, Duration::from_secs(3)) {
+            Ok(status) => panic!("nothing listens there, yet the probe answered {status}"),
+            Err(error) => format!("{error:#}"),
+        };
         assert!(
-            said.as_deref()
-                .is_ok_and(|said| said.starts_with(&format!("connect {address}"))),
-            "the failure says that the connect did not succeed: {said:?}"
+            refused.starts_with(&format!("connect {address}")),
+            "the failure says that the connect did not succeed: {refused}"
         );
     }
 
