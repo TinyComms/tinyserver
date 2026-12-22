@@ -6,6 +6,7 @@
 //! modes, are never overwritten, and are the only place a link is written: the log gets counts.
 
 use std::fs::OpenOptions;
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -184,9 +185,38 @@ async fn claim_links(
         println!("Everyone already has a passkey. No links made.");
         return Ok(());
     }
+    let made = write_links(out, &chosen, public, move |id: String| async move {
+        db::mint_claim(pool, &id, days)
+            .await
+            .map_err(anyhow::Error::from)
+    })
+    .await?;
+    // Counts only: a link is written to the file and nowhere else.
+    tracing::info!(links = made, days, "claim links made");
+    println!(
+        "Made {made} claim links, good for {days} days, in {}.\n\
+         Each works once and only for its member. Hand each person only their own, \
+         by a way you trust. Delete the file when you are done.",
+        out.display()
+    );
+    Ok(())
+}
+
+/// One row in `out` per member with the link `mint` makes for them. Returns how many were
+/// made.
+async fn write_links<F, Fut>(
+    out: &Path,
+    members: &[&db::RosterRow],
+    public: &str,
+    mut mint: F,
+) -> anyhow::Result<usize>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = anyhow::Result<String>>,
+{
     let mut text = row(&["user_id", "name", "email", "link"]);
-    for member in &chosen {
-        let token = db::mint_claim(pool, &member.user_id, days).await?;
+    for member in members {
+        let token = mint(member.user_id.clone()).await?;
         text.push_str(&row(&[
             &member.user_id,
             &member.display_name,
@@ -195,16 +225,7 @@ async fn claim_links(
         ]));
     }
     write_private(out, &text)?;
-    // Counts only: a link is written to the file and nowhere else.
-    tracing::info!(links = chosen.len(), days, "claim links made");
-    println!(
-        "Made {} claim links, good for {days} days, in {}.\n\
-         Each works once and only for its member. Hand each person only their own, \
-         by a way you trust. Delete the file when you are done.",
-        chosen.len(),
-        out.display()
-    );
-    Ok(())
+    Ok(members.len())
 }
 
 async fn status(pool: &db::PgPool) -> anyhow::Result<()> {
@@ -265,7 +286,65 @@ async fn retire(pool: &db::PgPool, apply: bool) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{field, row, write_private};
+    use std::future::Ready;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use super::{field, row, write_links, write_private};
+
+    const PUBLIC: &str = "https://chat.example.org";
+
+    /// A member as the roster lists one who has no passkey yet.
+    fn member(user_id: &str) -> db::RosterRow {
+        db::RosterRow {
+            user_id: user_id.to_string(),
+            display_name: format!("Name {user_id}"),
+            email: Some(format!("{user_id}@example.org")),
+            role: Some("member".to_string()),
+            joined_at: "2026-01-01".to_string(),
+            last_seen_at: None,
+            passkeys: 0,
+            banned: false,
+            issuers: Vec::new(),
+            identities: Vec::new(),
+        }
+    }
+
+    /// A directory of one's own under the temp dir, so tests that share a process do not take
+    /// each other's files.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinyserver-claim-links-{name}-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// Stands in for `db::mint_claim`: writes down each member it is asked for, and fails for
+    /// the one `refuse` names, as a database that is down would.
+    fn mint(
+        mints: &Arc<Mutex<Vec<String>>>,
+        refuse: Option<&str>,
+    ) -> impl FnMut(String) -> Ready<anyhow::Result<String>> {
+        let mints = Arc::clone(mints);
+        let refuse = refuse.map(str::to_string);
+        move |id: String| {
+            mints.lock().expect("mints").push(id.clone());
+            let link = if refuse.as_deref() == Some(id.as_str()) {
+                Err(anyhow::anyhow!("the database is away"))
+            } else {
+                anyhow::Ok(format!("token-for-{id}"))
+            };
+            std::future::ready(link)
+        }
+    }
+
+    /// The members a `mint` was asked for, in order.
+    fn links_made(mints: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        mints.lock().expect("mints").clone()
+    }
 
     #[test]
     fn a_field_cannot_break_its_row() {
@@ -287,6 +366,78 @@ mod tests {
             let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn no_link_is_made_while_the_output_file_already_exists() {
+        let dir = scratch("taken");
+        let out = dir.join("claims.tsv");
+        std::fs::write(&out, "links sent last week\n").expect("the old file");
+        let mints = Arc::new(Mutex::new(Vec::new()));
+        let ada = member("ada");
+
+        let made = write_links(&out, &[&ada], PUBLIC, mint(&mints, None)).await;
+
+        assert!(made.is_err(), "an existing file is never overwritten");
+        // A made link replaces the member's older one at once, and its token is written nowhere.
+        let made_links = links_made(&mints);
+        assert!(
+            made_links.is_empty(),
+            "links were made for {made_links:?} and written nowhere"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out).expect("read"),
+            "links sent last week\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn no_link_is_made_while_the_output_file_cannot_be_made() {
+        let dir = scratch("nowhere");
+        // Its directory does not exist, as when the path cannot be written.
+        let out = dir.join("no-such-directory").join("claims.tsv");
+        let mints = Arc::new(Mutex::new(Vec::new()));
+        let (ada, grace) = (member("ada"), member("grace"));
+
+        let made = write_links(&out, &[&ada, &grace], PUBLIC, mint(&mints, None)).await;
+
+        assert!(made.is_err(), "{} cannot be made", out.display());
+        let made_links = links_made(&mints);
+        assert!(
+            made_links.is_empty(),
+            "links were made for {made_links:?} and written nowhere"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_link_that_fails_partway_keeps_the_links_before_it_in_the_file() {
+        let dir = scratch("partway");
+        let out = dir.join("claims.tsv");
+        let mints = Arc::new(Mutex::new(Vec::new()));
+        let (ada, grace, lin) = (member("ada"), member("grace"), member("lin"));
+
+        let made = write_links(
+            &out,
+            &[&ada, &grace, &lin],
+            PUBLIC,
+            mint(&mints, Some("grace")),
+        )
+        .await;
+
+        assert!(made.is_err(), "nothing more is made after a link fails");
+        // Making Ada's link replaced her older one at once, so the file is where hers now is.
+        assert_eq!(
+            std::fs::read_to_string(&out).expect("the file, holding the links made until then"),
+            concat!(
+                "user_id\tname\temail\tlink\n",
+                "ada\tName ada\tada@example.org",
+                "\thttps://chat.example.org/v1/auth/passkey/claim#token-for-ada\n",
+            ),
+        );
+        assert_eq!(links_made(&mints), ["ada", "grace"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
