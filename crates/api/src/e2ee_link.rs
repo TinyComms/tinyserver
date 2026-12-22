@@ -51,7 +51,8 @@ const WAITERS_PER_PERSON: usize = 4;
 const RECHECK: Duration = Duration::from_secs(2);
 /// A message body: 8 KiB as base64, and the fields around it.
 const MESSAGE_BODY: usize = 16 * 1024;
-/// What one read of the archive file, and one piece of the response, holds.
+/// What one read of a file this serves (a link archive, a transfer blob, an attachment), and one
+/// piece of its response, holds.
 const CHUNK: usize = 64 * 1024;
 
 /// What the link routes share: their limits, and a wake-up per link for reads that wait.
@@ -481,6 +482,31 @@ async fn serve_archive(
     ranged(file, total, headers).await
 }
 
+/// The next `len` bytes of `file`, from where it is, as a response body read `CHUNK` at a time:
+/// nothing holds more than one piece of the file. A file that ends early is an error, never a
+/// short body. Also the media download, which sends a whole attachment.
+pub(crate) fn pieces(file: tokio::fs::File, len: u64) -> Body {
+    let stream = futures_util::stream::unfold((file, len), |(mut file, left)| async move {
+        if left == 0 {
+            return None;
+        }
+        let want = usize::try_from(left).map_or(CHUNK, |left| left.min(CHUNK));
+        let mut buffer = vec![0u8; want];
+        match file.read(&mut buffer).await {
+            Ok(0) => Some((
+                Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+                (file, 0),
+            )),
+            Ok(read) => {
+                buffer.truncate(read);
+                Some((Ok(Bytes::from(buffer)), (file, left - read as u64)))
+            }
+            Err(error) => Some((Err(error), (file, 0))),
+        }
+    });
+    Body::from_stream(stream)
+}
+
 /// A file `total` bytes long as a response: whole, or the one byte range the request asks for.
 /// Also the transfer relay's blob download.
 pub(crate) async fn ranged(
@@ -508,25 +534,7 @@ pub(crate) async fn ranged(
             .await
             .map_err(|_| Error::Unavailable)?;
     }
-    let stream = futures_util::stream::unfold((file, len), |(mut file, left)| async move {
-        if left == 0 {
-            return None;
-        }
-        let want = usize::try_from(left).map_or(CHUNK, |left| left.min(CHUNK));
-        let mut buffer = vec![0u8; want];
-        match file.read(&mut buffer).await {
-            Ok(0) => Some((
-                Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
-                (file, 0),
-            )),
-            Ok(read) => {
-                buffer.truncate(read);
-                Some((Ok(Bytes::from(buffer)), (file, left - read as u64)))
-            }
-            Err(error) => Some((Err(error), (file, 0))),
-        }
-    });
-    let mut response = (status, Body::from_stream(stream)).into_response();
+    let mut response = (status, pieces(file, len)).into_response();
     let out = response.headers_mut();
     out.insert(
         header::CONTENT_TYPE,

@@ -345,6 +345,8 @@ Clients send the session and, when they use the signed URL, all three query para
 
 `Content-Disposition` is `inline` for PNG, JPEG, WebP, and GIF, and `attachment` for everything else, with `filename` and `filename*`.
 
+The download is sent in pieces as the file is read, so the server never holds a whole attachment for one download, and a slow disk delays that request only. `Content-Length` is the file's size. `Range` is not read on this route: a request that sends one gets the whole file.
+
 ## Device linking
 
 A person's new device and one they already have exchange sealed messages, and the old one hands over an archive of history, through these routes. The server cannot read any of it. Only sessions of the person who made a link can touch it; anyone else, the owner included, gets `404`. Bots are refused. The protocol, limits and what the server keeps are in [`e2ee-text.md`](e2ee-text.md#device-linking) section 5.
