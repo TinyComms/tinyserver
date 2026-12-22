@@ -1,0 +1,10 @@
+{
+  "id": "claim-links-file-first",
+  "title": "auth claim-links makes its links file before the first link, so an output file it cannot write leaves every link as it was",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": [],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "unit tests of the server binary's operator command with a recorded stand-in for the minting; not released-client or native GUI certification",
+  "native_client_proof": "no released client has the operator's auth command and nothing on the wire changes; the lab runs run.sh on each platform"
+}
