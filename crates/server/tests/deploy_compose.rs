@@ -110,6 +110,25 @@ fn service(file: &str, name: &str) -> Option<Service> {
     found
 }
 
+/// The lines of one service of one compose file, from the line under its name to the next service
+/// or section: what `service` reads the keys of, with what lies under them.
+fn block(file: &str, name: &str) -> Vec<String> {
+    let text = read(file);
+    let header = format!("  {name}:");
+    let mut found = Vec::new();
+    for line in text
+        .lines()
+        .skip_while(|line| !line.starts_with(&header))
+        .skip(1)
+    {
+        if !line.trim().is_empty() && indent(line) <= 2 {
+            break;
+        }
+        found.push(line.to_string());
+    }
+    found
+}
+
 /// Every compose file in `deploy/` that is laid over `compose.yml`.
 fn overlays() -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(deploy_dir())
@@ -195,6 +214,30 @@ fn compose_yml_keeps_the_e2ee_key_on_a_volume() {
         "TINYSERVER_SCAN_ENGINE",
     ] {
         assert!(environment.contains_key(required), "{required}");
+    }
+}
+
+#[test]
+fn the_server_has_a_health_check_and_the_tunnel_waits_for_it() {
+    let server = block(BASE, SERVICE);
+    assert!(
+        server
+            .iter()
+            .any(|line| line.trim() == "test: [\"CMD\", \"tinyserver\", \"health\"]"),
+        "compose.yml gives the server no health check that asks /health:\n{}",
+        server.join("\n")
+    );
+    // The passkey overlay replaces what the tunnel depends on, so it has to say so itself.
+    for file in [BASE, "compose.passkey.yml"] {
+        let tunnel = block(file, "tunnel");
+        let waits = tunnel.windows(2).any(|pair| {
+            pair[0].trim() == "tinyserver:" && pair[1].trim() == "condition: service_healthy"
+        });
+        assert!(
+            waits,
+            "{file}: the tunnel does not wait for a healthy server:\n{}",
+            tunnel.join("\n")
+        );
     }
 }
 
