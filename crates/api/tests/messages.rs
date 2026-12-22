@@ -1202,7 +1202,7 @@ async fn a_download_is_sent_in_pieces_so_no_buffer_holds_the_whole_file() {
         assert_eq!(got, file, "the pieces are the file, in order");
         assert!(
             pieces > 1,
-            "four pieces were expected, the file is {pieces}"
+            "a file of this size comes in more than one piece; it came in {pieces}"
         );
         // The pieces do not know how long they are, so the handler says it. Without it the
         // client would be told to read until the server closes, which is not what it gets today.

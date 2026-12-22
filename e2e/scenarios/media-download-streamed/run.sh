@@ -9,7 +9,7 @@ trap 'rm -f "$log"' EXIT HUP INT TERM
 run() {
     name=$1
     printf '%s\n' "media download API integration: $name"
-    if ! cargo test -p api --test messages "$name" -- --exact --nocapture --test-threads=1 >"$log" 2>&1; then
+    if ! cargo test --locked -p api --test messages "$name" -- --exact --nocapture --test-threads=1 >"$log" 2>&1; then
         cat "$log"
         return 1
     fi

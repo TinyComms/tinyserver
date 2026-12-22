@@ -345,7 +345,7 @@ Clients send the session and, when they use the signed URL, all three query para
 
 `Content-Disposition` is `inline` for PNG, JPEG, WebP, and GIF, and `attachment` for everything else, with `filename` and `filename*`.
 
-The download is sent in pieces as the file is read, so the server never holds a whole attachment for one download, and a slow disk delays that request only. `Content-Length` is the file's size. `Range` is not read on this route: a request that sends one gets the whole file.
+The download is sent in pieces as the file is read, so the server never holds a whole attachment for one download, and a slow disk holds up that request on the blocking pool, which image decoding shares, and not the runtime's other work. `Content-Length` is the file's size. `Range` is not read on this route: a request that sends one gets the whole file.
 
 ## Device linking
 
