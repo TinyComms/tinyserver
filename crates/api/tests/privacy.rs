@@ -241,13 +241,15 @@ async fn plan_of(db: &TestDb, statement: &str, key: &str) -> String {
             .await
             .expect("setting");
     }
-    let plan: String = sqlx::query_scalar(&format!("EXPLAIN (FORMAT JSON) {statement}"))
+    // One text line per line of the plan. The JSON form comes back as SQL type `json`, which
+    // sqlx does not decode into a `String`.
+    let lines: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN (FORMAT TEXT) {statement}"))
         .bind(key)
-        .fetch_one(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .expect("explain");
     tx.rollback().await.expect("rollback");
-    plan
+    lines.join("\n")
 }
 
 #[tokio::test]
