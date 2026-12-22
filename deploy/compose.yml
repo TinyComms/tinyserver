@@ -155,6 +155,37 @@ services:
     ports:
       - "${TINYSERVER_MEDIA_PORT:-50000}:${TINYSERVER_MEDIA_PORT:-50000}/udp"
       - "${TINYSERVER_MEDIA_PORT:-50000}:${TINYSERVER_MEDIA_PORT:-50000}/tcp"
+    # Healthy while `GET /health` answers 200. The server binary asks inside the container, as
+    # the image has no HTTP client, and on the loopback: `BIND` names every interface for the
+    # tunnel, and `0.0.0.0` is not an address that can be asked. The tunnel waits for this (see
+    # `tunnel`), so `docker compose up -d` waits for it too. A container that is unhealthy is not
+    # restarted by Compose on its own (deploy/README.md, "Health check").
+    #
+    # When the probes run follows the engine. While the container is starting (inside the first
+    # 340s, until a probe passes), Engine 27 and later probe every 5s; after that every 30s.
+    # Engine 25 and 26 probed every 30s from the start. A failed probe in the start period is not
+    # counted, and a probe that passes at any time is healthy.
+    #   * `serve` listens only once sign-in is ready, and it retries a provider that is not: 13
+    #     tries, each within 20s (discovery and keys, 10s each), 5s apart, so 320s at the most
+    #     for the one provider configured here (crates/server/src/main.rs, `sign_in`). The code
+    #     allows that start, so it must not fail: start_period is above it and the probe after it.
+    #   * A start that ends well is healthy at the first probe after the server listens: within
+    #     5s of its first answer (30s on Engine 25 and 26).
+    #   * A process that keeps running and never answers is unhealthy about 400s after it began:
+    #     the probes at 340s, 370s and 400s are the three that count (on Engine 25 and 26, which
+    #     probe every 30s from the start, 360s, 390s and 420s: 420s). `up -d` waits that long and
+    #     then fails, with the tunnel created and not started. Nothing starts it later; `up -d`
+    #     again, once the server answers, does.
+    #   * A process that exits is started again by `restart: unless-stopped`, and each start
+    #     begins the check anew. While the server is down the container counts as unhealthy, so
+    #     `up -d` may fail there as above, or wait through the restarts (README).
+    # The probe ends within 3s, connect, ask and answer together, inside `timeout`.
+    healthcheck:
+      test: ["CMD", "tinyserver", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 340s
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -342,8 +373,11 @@ services:
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN}
     depends_on:
-      - tinyserver
-      - pocket-id
+      # Only once the server answers, so the tunnel does not take requests it cannot pass on.
+      tinyserver:
+        condition: service_healthy
+      pocket-id:
+        condition: service_healthy
     restart: unless-stopped
     read_only: true
     cap_drop:

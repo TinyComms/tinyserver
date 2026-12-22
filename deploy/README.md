@@ -271,6 +271,53 @@ The release that moved the database owner password out of the serving container 
 - **Sign-in limiter.** It counts the connection's own address and believes `cf-connecting-ip` only from a trusted proxy. The default trusts private, loopback, link-local and 100.64.0.0/10 peers, which covers cloudflared on the `inside` network. To trust only the tunnel, set `TINYSERVER_TRUSTED_PROXIES=172.30.53.10` (or your `TINYSERVER_TUNNEL_IP`); a proxy with a public address must be listed; `none` believes no header.
 - **Single-container setups** that run the image on its own and pass `DATABASE_URL_MIGRATE` keep working: the entrypoint still migrates and bootstraps when that variable is set, then drops it before serving. That keeps the owner role in the serving process; prefer running `tinyserver migrate` and `tinyserver bootstrap` as a separate step.
 
+## Health check
+
+The `tinyserver` container has a health check: every 30 seconds Docker Engine runs `tinyserver health`
+inside it, every 5 seconds while the container is starting on Engine 27 and later, which asks
+`GET /health` and exits 0 on `200`. It asks on the socket `BIND` names, and
+on the loopback when `BIND` names every interface, as the `0.0.0.0:8080` of `compose.yml` does:
+the server binds every interface for the tunnel, and only an address can be asked. The container
+is unhealthy after three failures in a row, `docker compose ps` shows it, and the tunnel starts
+only once the server is healthy.
+
+**`docker compose up -d` waits for that.** It returns once the check has passed: within 5 seconds
+of the server's first answer (30 on Docker Engine 25 and 26, which probe every 30 seconds from the
+start; 27 and later every 5 seconds while the container is starting). It fails with `dependency
+failed to start: container … is unhealthy` when three probes in a row fail after the start period,
+about 7 minutes after a start where the server keeps running and never answers. A failed `up`
+leaves the tunnel created and not started, and nothing starts it later, not even when the server
+answers after all: run `docker compose up -d` again then. `deploy/release-cut.sh` runs the same
+`up`, so a start that fails this way ends the deploy with the new tree in place and no tunnel.
+
+**A server that exits while starting can end either way.** When its sign-in provider stays
+unreachable, `sign_in` gives up after its tries, the process exits, and `restart: unless-stopped`
+starts it again. Each start begins the check anew, and while the server is down the container
+counts as unhealthy: `up -d` may fail with the same message and the same end state as above, or it
+may wait through the restarts, until one start answers or somebody interrupts it. In
+`deploy/release-cut.sh` the first is a failed deploy with the new tree in place and no tunnel, and
+the second a visit that does not return. Either way: see to the provider, then run
+`docker compose up -d` again.
+
+The start period is 340 seconds because the server does not listen until it has reached its
+sign-in provider, and it keeps trying one that is not ready: 13 tries, each allowed 20 seconds,
+5 seconds apart, so 320 seconds at the most for the one provider `compose.yml` configures
+(`sign_in` in `crates/server/src/main.rs`). The slowest start the code allows is therefore never
+a failed start. The arithmetic is in the comment above `healthcheck` in `compose.yml`. With more
+than one provider (`TINYSERVER_OIDC_PROVIDERS`) the tries take as many times, as the providers
+are tried one after the other: raise `start_period` with them.
+
+`/health` answers `503` when the database or the schema cannot be read, and once the media
+server has stopped. **A container that is unhealthy is not restarted by Compose on its own.**
+`restart: unless-stopped` restarts a process that exits, as the server does when the media server
+stops, and not one that keeps running and stops answering. To restart that too, add a watchdog
+that restarts unhealthy containers, such as the `autoheal` sidecar with the label `autoheal=true`
+on `tinyserver`. That is a choice for whoever runs the host; the compose files here do not make it.
+
+The check needs an image that has `tinyserver health`. With an older image the command is
+missing, the container stays unhealthy and the tunnel does not start: use the compose files of
+the release the image comes from.
+
 ## Stopping
 
 `docker stop` sends SIGTERM. The server ends every call, finishes the requests it has, and exits.

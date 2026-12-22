@@ -8,6 +8,8 @@
 # those. What this file does change:
 #   * the image and the command, to the stand-in and `sleep`, and for init a psql that proves the
 #     owner credentials work;
+#   * the serving container's health check, to one the stand-in can pass: the stand-in has no
+#     `tinyserver` to run, and the tunnel waits on a healthy server;
 #   * what the serving container waits for, so it does not wait for Pocket ID, clamd and the tunnel,
 #     none of which a check needs and two of which need a network and a token;
 #   * the published media port is dropped, so a check does not open a port on the host. The port
@@ -27,6 +29,14 @@ services:
     # limit. The real server is PID 1 and is not a shell script. This is only for the stand-in.
     init: true
     ports: !reset []
+    # compose.yml's check runs `tinyserver health`, which the stand-in image does not have. The
+    # check cannot be taken away either: the tunnel waits for a healthy server (compose.yml,
+    # `tunnel`), and a full `up -d` starts the tunnel, as the end of a restore does
+    # (deploy/tenant/operator.sh). So the stand-in keeps a check, one that passes at once. It is
+    # asked at once too: the 30s of compose.yml would be added to every `up -d` of a check.
+    healthcheck:
+      test: ["CMD", "true"]
+      interval: 1s
     depends_on: !override
       postgres:
         condition: service_healthy
