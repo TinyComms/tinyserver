@@ -16,7 +16,7 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 use crate::auth::{sign_in_in, AuthError, Groups, Profile, SignedIn};
-use crate::community::{from_sql, scope};
+use crate::community::{from_sql, scope, STAMP};
 use crate::session::{new_token, token_digest};
 use crate::{Caller, CommunityError, DbError};
 
@@ -672,11 +672,12 @@ type MineRow = (String, String, String, Option<String>, bool, bool, bool);
 
 pub async fn list_mine(pool: &PgPool, caller: &Caller) -> Result<Vec<PasskeyRow>, CommunityError> {
     let mut tx = scope(pool, caller).await?;
-    let rows: Vec<MineRow> = sqlx::query_as(
-        "SELECT id::text, label, created_at::text, last_used_at::text, backup_eligible,
+    let rows: Vec<MineRow> = sqlx::query_as(&format!(
+        "SELECT id::text, label, to_char(created_at AT TIME ZONE 'UTC', '{STAMP}'),
+                to_char(last_used_at AT TIME ZONE 'UTC', '{STAMP}'), backup_eligible,
                 backup_state, flagged
-         FROM app_passkey_list()",
-    )
+         FROM app_passkey_list()"
+    ))
     .fetch_all(&mut *tx)
     .await
     .map_err(from_sql)?;

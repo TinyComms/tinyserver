@@ -1,7 +1,7 @@
 //! First-run setup. After the owner signs in for the first time, a client asks `GET /v1/setup`
 //! and offers the choices it describes; `PUT /v1/setup` applies them. The same two routes change
-//! the choices later. `PATCH /v1/setup` is the same as `PUT`; a body with only `device_handoff`
-//! flips that switch without marking setup done.
+//! the choices later. `PATCH /v1/setup` is the same as `PUT`; a body with only
+//! `device_handoff` or `password_rules` changes that without marking setup done.
 //!
 //! The server writes the outline itself, so a client shows what the server will really do and
 //! has no copy of its own to keep in step. Owners only: these choices say what the community
@@ -14,7 +14,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use db::{
-    ActivityVisibility, PgPool, Preset, ProviderProfile, SetupChange, SetupError, SignInMethods,
+    ActivityVisibility, PasswordRules, PgPool, Preset, ProviderProfile, SetupChange, SetupError,
+    SignInMethods,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -241,6 +242,10 @@ async fn show(
         tracing::warn!(%error, "device handoff setting not read");
         SetupFailure::Api(ApiError::Unavailable)
     })?;
+    let password_rules = db::password_rules(&pool).await.map_err(|error| {
+        tracing::warn!(%error, "password rules not read");
+        SetupFailure::Api(ApiError::Unavailable)
+    })?;
     Ok(Json(json!({
         "needed": state.completed_at.is_none(),
         "completed_at": state.completed_at,
@@ -263,6 +268,8 @@ async fn show(
         // Whether a signed-in device may hand a new device a session. On unless the owner turned
         // it off; independent of the presets.
         "device_handoff": device_handoff,
+        // What a new password must be, where the server takes them. Independent of the presets.
+        "password_rules": password_rules,
     })))
 }
 
@@ -288,6 +295,9 @@ struct ApplyBody {
     /// Allow or refuse device handoff. Turning it off ends every grant in flight.
     #[serde(default)]
     device_handoff: Option<bool>,
+    /// What a new password must be, whole. Passwords already set keep working.
+    #[serde(default)]
+    password_rules: Option<PasswordRules>,
 }
 
 impl ApplyBody {
@@ -299,6 +309,7 @@ impl ApplyBody {
         change.erase_emails = self.erase_emails;
         change.allow_lockout = self.allow_lockout;
         change.device_handoff = self.device_handoff;
+        change.password_rules = self.password_rules;
         change
     }
 }
@@ -311,6 +322,9 @@ async fn apply(
 ) -> Result<Json<db::Applied>, SetupFailure> {
     let caller = caller(&pool, &headers).await?;
     let Json(body) = body.map_err(|_| SetupFailure::Api(ApiError::Invalid))?;
+    if body.password_rules.is_some_and(|rules| !rules.valid()) {
+        return Err(SetupFailure::Api(ApiError::Invalid));
+    }
     let mut applied = db::apply_setup(&pool, &caller, &body.change(), deployment.sso).await?;
     applied.settings.sign_in_methods = applied.settings.sign_in_methods.in_force(deployment.sso);
     tracing::info!(
@@ -469,14 +483,14 @@ mod tests {
             serde_json::from_value(json!({ "device_handoff": false })).expect("body");
         let change = body.change();
         assert_eq!(change.device_handoff, Some(false));
-        assert!(change.only_device_handoff());
+        assert!(change.only_switches());
         let body: ApplyBody =
             serde_json::from_value(json!({ "preset": "privacy", "device_handoff": true }))
                 .expect("body");
         let change = body.change();
         assert_eq!(change.device_handoff, Some(true));
         assert_eq!(change.sign_in_methods, Some(SignInMethods::Passkey));
-        assert!(!change.only_device_handoff());
+        assert!(!change.only_switches());
         // Not a boolean is not a body.
         assert!(serde_json::from_value::<ApplyBody>(json!({ "device_handoff": "no" })).is_err());
     }

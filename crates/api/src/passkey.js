@@ -67,7 +67,9 @@
     wrong_password: 'Wrong username or password.',
     bad_username: 'A username is 3 to 32 letters, numbers, dots, dashes or underscores.',
     username_taken: 'Someone here already has that username. Pick another.',
-    password_length: 'A password is 12 to 128 characters long.',
+    // The page checks these itself, so the server only says so when they changed since.
+    password_length: 'This server changed its password rules. Reload this page to see them.',
+    password_complexity: 'This server changed its password rules. Reload this page to see them.',
     password_has_username: 'Your password contains your username. Pick another password.',
     passwords_off: 'This server does not take passwords any more. Go back to Tiny and start again.',
     offline: 'The server could not be reached. Try again.',
@@ -277,6 +279,16 @@
     });
   }
 
+  // The server's own rules, which it wrote on the form (password.rs checks the same ones).
+  function meets(password, form) {
+    function lacks(rule, pattern) {
+      return form.hasAttribute(rule) && !pattern.test(password);
+    }
+    return Array.from(password).length >= Number(form.getAttribute('data-min')) &&
+      !lacks('data-mixed-case', /\p{Lowercase}/u) && !lacks('data-mixed-case', /\p{Uppercase}/u) &&
+      !lacks('data-number', /\p{N}/u) && !lacks('data-symbol', /[^\p{Alphabetic}\p{N}]/u);
+  }
+
   // What a form holds, or null once the person was told what to fix. The password is put in one
   // Unicode form, so an accent typed on another system is the same password.
   function typed(id, choosing) {
@@ -287,8 +299,8 @@
       problem = 'Type a username and a password.';
     } else if (choosing && !/^[a-z0-9._-]{3,32}$/.test(username)) {
       problem = problems.bad_username;
-    } else if (choosing && Array.from(password).length < 12) {
-      problem = problems.password_length;
+    } else if (choosing && !meets(password, $(id))) {
+      problem = 'Your password needs ' + $(id).getAttribute('data-needs') + '.';
     }
     if (problem) {
       say(problem, true);

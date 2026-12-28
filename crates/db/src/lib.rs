@@ -114,8 +114,9 @@ pub use passkey::{
     UpgradePeek, CEREMONY_SECS, CONTINUE_SECS, PASSKEY_ISSUER, RECOVERY_CODES,
 };
 pub use password::{
-    claim_with_password, find_password, recover_with_password, signup_with_password, username_of,
-    username_taken, FoundPassword, NewPassword, PasswordClaim, PasswordRecovery, PasswordSignup,
+    claim_with_password, find_password, password_rules, recover_with_password,
+    signup_with_password, username_of, username_taken, FoundPassword, NewPassword, PasswordClaim,
+    PasswordRecovery, PasswordRules, PasswordSignup,
 };
 pub use reports::{
     file_report, get_report, list_reports, retention_days, retention_days_from, update_report,

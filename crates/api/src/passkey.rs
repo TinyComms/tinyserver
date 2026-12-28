@@ -113,7 +113,7 @@ impl Passkeys {
 
 /// The address of the sign-in page for the pending sign-in `state`.
 pub(crate) fn page_url(public_url: &str, state: &str) -> String {
-    let mut url = format!("{public_url}/v1/auth/passkey");
+    let mut url = format!("{public_url}/signin");
     if let Ok(mut parsed) = Url::parse(&url) {
         parsed.query_pairs_mut().append_pair("state", state);
         url = parsed.to_string();
@@ -123,8 +123,11 @@ pub(crate) fn page_url(public_url: &str, state: &str) -> String {
 
 pub(crate) fn routes() -> Router<PgPool> {
     let flow = Router::new()
-        .route("/v1/auth/passkey", get(signin_page))
+        .route("/signin", get(signin_page))
+        .route("/claim", get(claim_page))
         .route("/", get(home_page))
+        // The pages' addresses before servers took passwords. Links already sent out use them.
+        .route("/v1/auth/passkey", get(signin_page))
         .route("/v1/auth/passkey/claim", get(claim_page))
         .route("/v1/auth/passkey/login/begin", post(login_begin))
         .route("/v1/auth/passkey/login/finish", post(login_finish))
@@ -1396,7 +1399,7 @@ async fn link_mine(
 /// The claim link. The token is in the fragment, which a browser never sends, so it reaches no
 /// access log, proxy log or `Referer`: only the page's script reads it.
 pub fn claim_url(public_url: &str, token: &str) -> String {
-    format!("{public_url}/v1/auth/passkey/claim#{token}")
+    format!("{public_url}/claim#{token}")
 }
 
 // The pages.
@@ -1635,8 +1638,11 @@ async fn signin_page(
             )
         })
         .unwrap_or_default();
+    let Ok(rules) = db::password_rules(&pool).await else {
+        return server_trouble();
+    };
     let lead = if chosen.takes_password() {
-        lead_with_password(invited, chosen.takes_passkey())
+        lead_with_password(invited, chosen.takes_passkey(), &rules)
     } else {
         lead_with_passkey(invited)
     };
@@ -1647,7 +1653,12 @@ async fn signin_page(
             format!(
                 "<section id=\"reset\" class=\"stack\" hidden>\n<p id=\"reset-who\"></p>\n{}\n\
                  </section>\n",
-                ways_to_set("recovery", "Save my password", chosen.takes_passkey())
+                ways_to_set(
+                    "recovery",
+                    "Save my password",
+                    chosen.takes_passkey(),
+                    &rules
+                )
             ),
             "",
         )
@@ -1684,20 +1695,60 @@ const YOUR_NAME: &str = "<div><label for=\"name\">Your name</label>\n\
     <input type=\"text\" id=\"name\" maxlength=\"80\" autocomplete=\"nickname\" \
     placeholder=\"What people will call you\"></div>\n";
 
+/// What a new password must be, to follow "Use" or "Your password needs".
+fn password_needs(rules: &db::PasswordRules) -> String {
+    let parts: Vec<&str> = [
+        (rules.mixed_case, "upper and lower case letters"),
+        (rules.number, "a number"),
+        (rules.symbol, "a symbol"),
+    ]
+    .into_iter()
+    .filter_map(|(on, words)| on.then_some(words))
+    .collect();
+    let with = match parts.split_last() {
+        None => String::new(),
+        Some((last, [])) => format!(", with {last}"),
+        Some((last, rest)) => format!(", with {} and {last}", rest.join(", ")),
+    };
+    format!("at least {} characters{with}", rules.min_length)
+}
+
 /// A username and password to type. The form submits to the page's script; the policy lets it go
-/// nowhere else. `make` is for a password being chosen, which a browser may then suggest.
-fn password_form(id: &str, button: &str, quiet: bool, make: bool) -> String {
-    let (kind, username_hint, password_hint) = if make {
+/// nowhere else. `rules` is for a password being chosen, which a browser may then suggest: the
+/// page's script reads them off the form, and the server checks them again.
+fn password_form(id: &str, button: &str, quiet: bool, rules: Option<&db::PasswordRules>) -> String {
+    let (kind, username_hint, password_hint, marks) = if let Some(rules) = rules {
+        let needs = password_needs(rules);
+        let tip = if *rules
+            == (db::PasswordRules {
+                min_length: rules.min_length,
+                ..Default::default()
+            }) {
+            " A few unrelated words work well."
+        } else {
+            ""
+        };
+        let mut marks = format!(" data-min=\"{}\" data-needs=\"{needs}\"", rules.min_length);
+        for (on, mark) in [
+            (rules.mixed_case, " data-mixed-case"),
+            (rules.number, " data-number"),
+            (rules.symbol, " data-symbol"),
+        ] {
+            if on {
+                marks.push_str(mark);
+            }
+        }
         (
             "new-password",
             "<p class=\"note\">You sign in with it. Other members don't see it.</p>\n",
-            "<p class=\"note\">At least 12 characters. A few unrelated words work well.</p>\n",
+            format!("<p class=\"note\">Use {needs}.{tip}</p>\n"),
+            marks,
         )
     } else {
-        ("current-password", "", "")
+        ("current-password", "", String::new(), String::new())
     };
     format!(
-        "<form id=\"{id}\" class=\"stack\" method=\"post\" novalidate>\n\
+        "<form id=\"{id}\" class=\"stack\" method=\"post\" novalidate{marks}>\n\
          <div><label for=\"{id}-username\">Username</label>\n\
          <input type=\"text\" id=\"{id}-username\" name=\"username\" maxlength=\"32\" \
          autocomplete=\"username\" autocapitalize=\"none\" autocorrect=\"off\" \
@@ -1713,7 +1764,7 @@ fn password_form(id: &str, button: &str, quiet: bool, make: bool) -> String {
 }
 
 /// The ways to set up signing in, on an account someone has proved is theirs.
-fn ways_to_set(id: &str, button: &str, passkey: bool) -> String {
+fn ways_to_set(id: &str, button: &str, passkey: bool, rules: &db::PasswordRules) -> String {
     let passkey_way = if passkey {
         format!(
             "<button class=\"button\" id=\"{id}-passkey\" type=\"button\" data-passkey>{KEY_ICON}\
@@ -1724,7 +1775,10 @@ fn ways_to_set(id: &str, button: &str, passkey: bool) -> String {
     } else {
         String::new()
     };
-    format!("{passkey_way}{}", password_form(id, button, passkey, true))
+    format!(
+        "{passkey_way}{}",
+        password_form(id, button, passkey, Some(rules))
+    )
 }
 
 /// The top of the sign-in page where passkeys are the only built-in way. An invited person is
@@ -1754,7 +1808,7 @@ fn lead_with_passkey(invited: bool) -> String {
 
 /// The top of the sign-in page where a password may be used. An invited person sees how to make
 /// an account, and may turn to signing in with the one they have.
-fn lead_with_password(invited: bool, passkey: bool) -> String {
+fn lead_with_password(invited: bool, passkey: bool, rules: &db::PasswordRules) -> String {
     let way_in = if passkey {
         format!(
             "<button class=\"button\" id=\"login\" type=\"button\" data-passkey>{KEY_ICON}Sign in \
@@ -1765,7 +1819,7 @@ fn lead_with_password(invited: bool, passkey: bool) -> String {
     };
     let known = format!(
         "{way_in}{}",
-        password_form("password-login", "Sign in", passkey, false)
+        password_form("password-login", "Sign in", passkey, None)
     );
     if !invited {
         return format!("<div class=\"stack\">\n{known}\n</div>");
@@ -1795,7 +1849,7 @@ fn lead_with_password(invited: bool, passkey: bool) -> String {
                 "Create my account"
             },
             passkey,
-            true
+            Some(rules)
         )
     )
 }
@@ -1851,11 +1905,14 @@ async fn claim_page(State(pool): State<PgPool>, Extension(sign_in): Extension<Si
     let Ok(chosen) = effective(&pool, &sign_in).await else {
         return server_trouble();
     };
+    let Ok(rules) = db::password_rules(&pool).await else {
+        return server_trouble();
+    };
     let way_in = way_in(sign_in.public_url());
     let (title, ways, note) = if chosen.takes_password() {
         (
             "Set up your sign-in",
-            ways_to_set("claim", "Save my password", chosen.takes_passkey()),
+            ways_to_set("claim", "Save my password", chosen.takes_passkey(), &rules),
             "Your account, roles and messages stay as they are.",
         )
     } else {
@@ -1891,17 +1948,14 @@ async fn claim_page(State(pool): State<PgPool>, Extension(sign_in): Extension<Si
 mod tests {
     use super::{
         app_signin_link, claim_url, creation_options, digest, display_name, label, page_url,
-        request_options, shaped, shown_address, POLICY, SCRIPT,
+        password_needs, request_options, shaped, shown_address, POLICY, SCRIPT,
     };
     use serde_json::json;
 
     #[test]
     fn a_claim_token_travels_in_the_fragment() {
         let url = claim_url("https://chat.example.org", "abc_DEF-123");
-        assert_eq!(
-            url,
-            "https://chat.example.org/v1/auth/passkey/claim#abc_DEF-123"
-        );
+        assert_eq!(url, "https://chat.example.org/claim#abc_DEF-123");
         assert!(!url.split('#').next().unwrap_or("").contains("abc_DEF"));
     }
 
@@ -1944,10 +1998,28 @@ mod tests {
     }
 
     #[test]
+    fn a_new_password_is_told_what_it_needs() {
+        let mut rules = db::PasswordRules::default();
+        assert_eq!(password_needs(&rules), "at least 12 characters");
+        rules.number = true;
+        assert_eq!(
+            password_needs(&rules),
+            "at least 12 characters, with a number"
+        );
+        rules.mixed_case = true;
+        rules.symbol = true;
+        rules.min_length = 8;
+        assert_eq!(
+            password_needs(&rules),
+            "at least 8 characters, with upper and lower case letters, a number and a symbol"
+        );
+    }
+
+    #[test]
     fn the_sign_in_page_address_carries_only_the_state() {
         assert_eq!(
             page_url("https://chat.example.org", "s-1_x"),
-            "https://chat.example.org/v1/auth/passkey?state=s-1_x"
+            "https://chat.example.org/signin?state=s-1_x"
         );
     }
 

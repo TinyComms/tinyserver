@@ -4,6 +4,7 @@
 //! (`passkey.rs`), so an account may have either or both. The table is reached only through the
 //! `app_password_*` functions of migration 0066. A password never comes here, only its hash.
 
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::auth::{sign_in_in, Groups, Profile, SignedIn};
@@ -11,7 +12,52 @@ use crate::outbox::emit;
 use crate::passkey::{attach_in, code_hashes, from_pg, seed_in, PasskeyError, PASSKEY_ISSUER};
 use crate::session::token_digest;
 use crate::transfer::{remove_transfer_blobs, revoke_user_transfers};
-use crate::CommunityError;
+use crate::{CommunityError, DbError};
+
+/// What the owner asks of a new password. Checked when one is set, never at sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordRules {
+    pub min_length: i16,
+    /// An upper case letter and a lower case one.
+    pub mixed_case: bool,
+    pub number: bool,
+    /// Something that is neither a letter nor a number.
+    pub symbol: bool,
+}
+
+impl PasswordRules {
+    /// The lengths an owner may choose from, as the columns' check has them.
+    pub fn valid(&self) -> bool {
+        (8..=64).contains(&self.min_length)
+    }
+}
+
+/// What the columns start as.
+impl Default for PasswordRules {
+    fn default() -> Self {
+        Self {
+            min_length: 12,
+            mixed_case: false,
+            number: false,
+            symbol: false,
+        }
+    }
+}
+
+/// No caller: the sign-in pages show these to whoever is choosing a password.
+pub async fn password_rules(pool: &PgPool) -> Result<PasswordRules, DbError> {
+    let (min_length, mixed_case, number, symbol) =
+        sqlx::query_as("SELECT min_length, mixed_case, number, symbol FROM app_password_rules()")
+            .fetch_one(pool)
+            .await?;
+    Ok(PasswordRules {
+        min_length,
+        mixed_case,
+        number,
+        symbol,
+    })
+}
 
 /// What a sign-in is checked against.
 pub struct FoundPassword {

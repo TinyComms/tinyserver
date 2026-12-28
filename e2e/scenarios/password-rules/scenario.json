@@ -1,0 +1,19 @@
+{
+  "id": "password-rules",
+  "title": "The owner sets how long and complex a new password is, and links are short",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux",
+    "android",
+    "ios"
+  ],
+  "needs": [
+    "server",
+    "isolated-postgres"
+  ],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "API integration against a real Postgres: the rules in setup, sign-up and the served pages, and the old and new page addresses",
+  "native_client_proof": "released clients open the address the server gives them, and leave out a setting they do not know"
+}
