@@ -12,7 +12,7 @@ the Postgres and Pocket ID images `deploy/compose.yml` names.
    half in Postgres.
 2. `deploy/compose.passkey.yml` over it, the command in step 9 of
    `docs/auth-passkeys.md`. The server must answer `/health`, say
-   `sign-in ready: passkeys only`, still be told the key file's path, and have
+   `sign-in ready: built in, no provider`, still be told the key file's path, and have
    the same key file and the same public key as in step 1.
 3. A restart with the overlay still on, and the same key file again.
 

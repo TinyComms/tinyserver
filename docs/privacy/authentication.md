@@ -4,7 +4,7 @@ How a person proves who they are to a tinyserver community, what identifying dat
 
 ## 1. The model in six lines
 
-1. tinyserver is an OpenID Connect (OIDC) relying party, not an authorization server. It has **no password column and no password sign-in**: `0004_oidc.sql` drops `users.password_hash`.
+1. tinyserver is an OpenID Connect (OIDC) relying party, not an authorization server. It also signs people in by itself, with a passkey (`0030`) or, **only if the owner allows it**, a username and password (`0066`); see [`../auth-passkeys.md`](../auth-passkeys.md). The rest of this document is about the provider.
 2. A person is the pair **(issuer, subject)** from a verified ID token (`user_identities`, primary key `(issuer, subject)`). The same person at two issuers is two accounts; email never links accounts. Test: `two_providers_make_two_identities_for_one_subject`.
 3. In the compose deployment the issuer is **Pocket ID**, where people sign in with **passkeys** only. A passkey's private key stays on the person's authenticator.
 4. Signing in proves identity to the server. It **never grants decryption**: call keys live in the apps, and text keys live on devices (the server holds only public device keys, #23; the client keeps them sealed under a key in the OS keychain, tinyclient #127).
@@ -36,7 +36,8 @@ Everything the server ever learns about a person from the provider is: `iss`, `s
 | Username | Becomes `display_name` through `preferred_username` only when `name` is blank | Required at sign-up | Can be a pseudonym |
 | Name | `display_name`: `name`, else `preferred_username`, else the email's local part, else "Member". Editable (`PATCH /v1/me`) | First and last name; may be blank (`tinyserver` copes with an empty name, commit "Use the username when the provider sends a blank name") | |
 | Email | `users.email`, **at account creation only** (no `UPDATE users` sets it later), if the ID token has an address-shaped one. Visible to the person and to `manage_server` holders | Optional (`REQUIRE_USER_EMAIL=false`), never marked verified (`EMAILS_VERIFIED=false`). No SMTP is configured | Test: `a_member_sees_their_own_email_and_not_another_members` |
-| Passkey | Never | Public key and credential id | |
+| Passkey | The public key and credential id, for one made at tinyserver | The same, for one made at Pocket ID | |
+| Password | An Argon2id hash and the username, for someone who set one at tinyserver. The username is shown to no other member | Never | `password_credentials`, closed to the runtime role. Test: `an_invited_person_joins_with_a_password_and_signs_in_again_in_any_case` |
 | Client IP address | Never stored | In Pocket ID's audit log, 90 days by default (unverified for the pinned version) | [`metadata.md`](metadata.md) section 12 |
 | Group membership | Not stored. Read from the token each sign-in | Yes | `TINYSERVER_OIDC_MEMBER_GROUPS`, `TINYSERVER_OIDC_ADMIN_GROUPS` |
 
@@ -84,7 +85,7 @@ Passkey-only sign-in moves recovery out of tinyserver and into two other places:
 | Lost every passkey; the person uses a synced passkey provider | The provider's own recovery | Whatever that provider requires (their identity, not TinyCloud's) | |
 | Lost every passkey, no sync | A Pocket ID administrator makes a **one-time login link** (`${AUTH_PUBLIC_URL}/lc/<token>`, valid an hour; `deploy/pocket-id/setup.sh` does it for the first admin) and the person adds a new passkey | The administrator must decide the requester is the account holder. **Nothing in the stack authenticates that**: no email, no security question. A recovery path controlled by an administrator is also an impersonation path for that administrator | |
 | Email recovery | **Not enabled**: no SMTP, and Pocket ID's email-based one-time access is off by default | Would require an email on the account, an SMTP relay (a new outbound path and a new party that sees the email), and trust that the mailbox is the person's. Also lets anyone with the mailbox sign in, as Pocket ID's documentation says | |
-| Recovery code or secondary credential | Not offered by tinyserver. Whether Pocket ID offers one for this version was not checked | | |
+| Recovery code or secondary credential | For a built-in passkey or password: ten single-use codes, or a claim link from the owner ([`../auth-passkeys.md`](../auth-passkeys.md) section 5). None for a Pocket ID account. Whether Pocket ID offers one for this version was not checked | | |
 
 **Cannot be recovered without a recovery credential or identifying information:** the Pocket ID account (so every tinyserver account that depends on it); with text E2EE the keys and therefore the readable history on lost devices. Specified behaviour: a person who has lost every device and starts again appears to other members as a **new identity**, loudly; key backup is a non-goal of v1 (the client shows a recovery key but nothing is backed up under it, tinyclient `docs/e2ee-text-client.md`); a new device reads nothing from before it was added (`e2ee-text.md` sections 3, 4, 8). For calls, a new install means a new identity key and members who verified the old one see a changed key.
 
@@ -127,6 +128,6 @@ This is a design constraint for the TinyCloud control plane (billing, provisioni
 | Which Pocket ID fields and logs record IPs, user agents or geolocation in `v2.19.1`, and how to shorten retention | Engineering. Not verified |
 | Can the Pocket ID account be deleted together with the tinyserver account, and by whom | Engineering requirement: the deletion flow should call Pocket ID's API or document the manual step |
 | Who holds the Pocket ID admin credential in a managed tenant, and what recovery policy applies | Product and security decision |
-| Offer a recovery credential (a printed code, a second passkey prompt) so recovery needs no administrator | Product decision. Not built |
+| Offer a recovery credential (a printed code, a second passkey prompt) so recovery needs no administrator | Built for the built-in sign-in (recovery codes). Not for Pocket ID accounts |
 | A "my sessions" list so a person can revoke one device | Not built |
 | Whether TinyCloud may act on a request to recover an account without identifying the requester | Question for counsel |

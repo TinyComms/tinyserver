@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use thiserror::Error;
 
 use crate::community::{audit, from_sql, scope, STAMP};
@@ -94,7 +94,7 @@ impl ActivityVisibility {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum SignInMethods {
     /// An identity provider. What the server did before passkeys.
     Provider,
@@ -102,6 +102,10 @@ pub enum SignInMethods {
     Any,
     /// Passkeys only: a new sign-in through an identity provider is refused.
     Passkey,
+    /// Either built-in way: a passkey, or a username and password.
+    PasskeyOrPassword,
+    /// A username and password only.
+    Password,
 }
 
 impl SignInMethods {
@@ -110,6 +114,8 @@ impl SignInMethods {
             Self::Provider => "provider",
             Self::Any => "any",
             Self::Passkey => "passkey",
+            Self::PasskeyOrPassword => "passkey_or_password",
+            Self::Password => "password",
         }
     }
 
@@ -118,8 +124,35 @@ impl SignInMethods {
             "provider" => Some(Self::Provider),
             "any" => Some(Self::Any),
             "passkey" => Some(Self::Passkey),
+            "passkey_or_password" => Some(Self::PasskeyOrPassword),
+            "password" => Some(Self::Password),
             _ => None,
         }
+    }
+
+    /// What this choice comes to on a server with or without an identity provider: with none,
+    /// passkeys are what is left of a choice that lets one in.
+    pub fn in_force(self, providers: bool) -> Self {
+        if self.takes_provider() && !providers {
+            Self::Passkey
+        } else {
+            self
+        }
+    }
+
+    /// Whether an identity provider may sign people in.
+    pub fn takes_provider(self) -> bool {
+        matches!(self, Self::Provider | Self::Any)
+    }
+
+    /// Whether a passkey signs people in.
+    pub fn takes_passkey(self) -> bool {
+        matches!(self, Self::Any | Self::Passkey | Self::PasskeyOrPassword)
+    }
+
+    /// Whether a username and password signs people in.
+    pub fn takes_password(self) -> bool {
+        matches!(self, Self::PasskeyOrPassword | Self::Password)
     }
 }
 
@@ -217,6 +250,10 @@ pub struct SetupState {
     /// Whether the owner has a provider sign-in, which provider only needs before it can be
     /// chosen again.
     pub owner_has_provider: bool,
+    /// Members who could not sign in under passwords only until they set one.
+    pub members_without_password: i32,
+    /// Whether the owner has a username and password.
+    pub owner_has_password: bool,
 }
 
 /// The owner's choices to apply. `None` leaves a choice as it is.
@@ -275,6 +312,12 @@ pub enum SetupError {
     /// Passkeys only, while this many members have no passkey.
     #[error("{0} members have no passkey")]
     MembersWithoutPasskey(i32),
+    /// Passwords only, while the owner has no password.
+    #[error("owner needs a password")]
+    OwnerNeedsPassword,
+    /// Passwords only, while this many members have no password.
+    #[error("{0} members have no password")]
+    MembersWithoutPassword(i32),
     /// Provider only, while the owner has no provider sign-in.
     #[error("owner needs a provider sign-in")]
     OwnerNeedsProvider,
@@ -298,6 +341,9 @@ fn classify(error: sqlx::Error) -> SetupError {
             Some("22023") if message == "owner_needs_passkey" => {
                 return SetupError::OwnerNeedsPasskey
             }
+            Some("22023") if message == "owner_needs_password" => {
+                return SetupError::OwnerNeedsPassword
+            }
             Some("22023") if message == "owner_needs_provider" => {
                 return SetupError::OwnerNeedsProvider
             }
@@ -307,6 +353,12 @@ fn classify(error: sqlx::Error) -> SetupError {
                     .and_then(|count| count.parse().ok())
                 {
                     return SetupError::MembersWithoutPasskey(count);
+                }
+                if let Some(count) = message
+                    .strip_prefix("members_without_password:")
+                    .and_then(|count| count.parse().ok())
+                {
+                    return SetupError::MembersWithoutPassword(count);
                 }
                 if let Some(count) = message
                     .strip_prefix("members_without_provider:")
@@ -324,39 +376,33 @@ fn classify(error: sqlx::Error) -> SetupError {
 /// Owners only.
 pub async fn setup_state(pool: &PgPool, caller: &Caller) -> Result<SetupState, SetupError> {
     let mut tx = scope(pool, caller).await?;
-    let row: (
-        Option<String>,
-        String,
-        String,
-        String,
-        i32,
-        i32,
-        i32,
-        i32,
-        bool,
-        bool,
-    ) = sqlx::query_as(&format!(
+    let row = sqlx::query(&format!(
         "SELECT to_char(completed_at AT TIME ZONE 'UTC', '{STAMP}'),
                     provider_profile, activity_visibility, sign_in_methods,
                     members, members_without_passkey, members_without_provider,
-                    emails_stored, owner_has_passkey, owner_has_provider
+                    emails_stored, owner_has_passkey, owner_has_provider,
+                    members_without_password, owner_has_password
              FROM app_setup_state()"
     ))
     .fetch_one(&mut *tx)
     .await
     .map_err(classify)?;
     tx.commit().await.map_err(from_sql)?;
-    let posture = posture_from(&row.1, &row.2, &row.3).map_err(CommunityError::Database)?;
-    Ok(SetupState {
-        completed_at: row.0,
-        posture,
-        members: row.4,
-        members_without_passkey: row.5,
-        members_without_provider: row.6,
-        emails_stored: row.7,
-        owner_has_passkey: row.8,
-        owner_has_provider: row.9,
-    })
+    let read = || -> Result<SetupState, DbError> {
+        Ok(SetupState {
+            completed_at: row.try_get(0)?,
+            posture: posture_from(row.try_get(1)?, row.try_get(2)?, row.try_get(3)?)?,
+            members: row.try_get(4)?,
+            members_without_passkey: row.try_get(5)?,
+            members_without_provider: row.try_get(6)?,
+            emails_stored: row.try_get(7)?,
+            owner_has_passkey: row.try_get(8)?,
+            owner_has_provider: row.try_get(9)?,
+            members_without_password: row.try_get(10)?,
+            owner_has_password: row.try_get(11)?,
+        })
+    };
+    read().map_err(|error| SetupError::Community(CommunityError::Database(error)))
 }
 
 /// A member as the owner's checklist shows them.
@@ -368,14 +414,17 @@ pub struct SetupMember {
     pub passkey: bool,
     /// Has a sign-in through an identity provider.
     pub provider: bool,
+    /// Has a username and password.
+    pub password: bool,
 }
 
 /// Owners only. Every member other than the caller who is not banned, by name. The owner's own
 /// state is in [`setup_state`].
 pub async fn setup_members(pool: &PgPool, caller: &Caller) -> Result<Vec<SetupMember>, SetupError> {
     let mut tx = scope(pool, caller).await?;
-    let rows: Vec<(String, String, bool, bool)> = sqlx::query_as(
-        "SELECT user_id::text, display_name, passkey, provider FROM app_setup_members()",
+    let rows: Vec<(String, String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT user_id::text, display_name, passkey, provider, password
+         FROM app_setup_members()",
     )
     .fetch_all(&mut *tx)
     .await
@@ -383,12 +432,15 @@ pub async fn setup_members(pool: &PgPool, caller: &Caller) -> Result<Vec<SetupMe
     tx.commit().await.map_err(from_sql)?;
     Ok(rows
         .into_iter()
-        .map(|(user_id, display_name, passkey, provider)| SetupMember {
-            user_id,
-            display_name,
-            passkey,
-            provider,
-        })
+        .map(
+            |(user_id, display_name, passkey, provider, password)| SetupMember {
+                user_id,
+                display_name,
+                passkey,
+                provider,
+                password,
+            },
+        )
         .collect())
 }
 

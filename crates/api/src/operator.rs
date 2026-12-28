@@ -173,7 +173,7 @@ fn read_only_allows(method: &Method, path: &str) -> bool {
 }
 
 /// The `POST` routes of `/v1/auth/` that stay open under `read_only`. Sign-up with an invite
-/// (`passkey/signup/begin`, `passkey/signup/finish`) and the sign-up link a provider makes for
+/// (`passkey/signup/begin`, `passkey/signup/finish`, `password/signup`) and the sign-up link a provider makes for
 /// one (`join`) are not here: they make a member, and a suspended community takes none. A route
 /// added under `/v1/auth/` later is refused until it is listed here.
 fn sign_in_stays_open(path: &str) -> bool {
@@ -195,6 +195,10 @@ fn sign_in_stays_open(path: &str) -> bool {
             | "/v1/auth/passkey/upgrade/finish"
             | "/v1/auth/passkey/upgrade/continue"
             | "/v1/auth/passkey/continue"
+            | "/v1/auth/password/login"
+            | "/v1/auth/password/recover/peek"
+            | "/v1/auth/password/recover"
+            | "/v1/auth/password/claim"
     )
 }
 
@@ -245,6 +249,7 @@ mod tests {
         for path in [
             "/v1/auth/passkey/signup/begin",
             "/v1/auth/passkey/signup/finish",
+            "/v1/auth/password/signup",
             "/v1/auth/join",
         ] {
             assert!(!read_only_allows(&Method::POST, path), "{path}");
@@ -267,6 +272,10 @@ mod tests {
             "/v1/auth/passkey/upgrade/finish",
             "/v1/auth/passkey/upgrade/continue",
             "/v1/auth/passkey/continue",
+            "/v1/auth/password/login",
+            "/v1/auth/password/recover/peek",
+            "/v1/auth/password/recover",
+            "/v1/auth/password/claim",
         ] {
             assert!(read_only_allows(&Method::POST, path), "{path}");
         }

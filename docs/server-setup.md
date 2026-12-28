@@ -39,7 +39,7 @@ Pocket ID). It decides what the new account starts with.
 
 It does not reach accounts that already exist, and a person signing in again is not changed by
 it. Removing addresses already held is a separate, explicit request (section 4). It does not reach
-an account made with a passkey: there is no provider, and the name is the one the person typed.
+an account made with a passkey or a password: there is no provider, and the name is the one the person typed.
 
 If this deployment has no single sign-on, the choice has nothing to act on, and `GET /v1/setup`
 marks it `"relevant": false` so a client can say so.
@@ -66,26 +66,33 @@ affected by this choice.
 | --- | --- |
 | `provider` (the default) | members sign in through the identity provider and nothing else; passkeys already made keep working but are not offered |
 | `any` | a passkey or the provider; the sign-in page offers both |
-| `passkey` | a sign-in through a provider is refused, and the passkey page stops offering one |
+| `passkey` | a passkey and nothing else |
+| `passkey_or_password` | a passkey, or a username and password; each member picks |
+| `password` | a username and password and nothing else |
 
-The choice takes effect at once. Passkeys are always on in the server; this says which sign-ins it
-accepts from people who are not yet members. On a deployment with no provider configured the
-stored value is irrelevant: sign-in is always by passkey, the choice is marked `"relevant": false`,
-and the `provider` guards below do not apply (the value is stored as sent).
+The choice takes effect at once. What a password is and how it is kept is in
+[`auth-passkeys.md`](auth-passkeys.md). Nothing turns passwords on but this choice.
 
-`passkey` closes the provider door for **new sign-ins**, and `provider` closes the passkey door
-the same way. Sessions already open carry on until they expire or the person signs out. A
+`provider` and `any` are offered only where a provider is configured. A deployment without one takes
+passkeys under either of them, so there `current` says `passkey`, and `passkey` is stored when one of
+them is sent. The `provider` guards below then do not apply.
+
+Each choice closes the other doors for **new sign-ins**. Sessions already open carry on until they expire or the person signs out. A
 provider that has just vouched for someone, part-way through signing in when the owner chose, is
 turned away with `error=passkey_only`, and the invite they carried is not spent.
 
-Moving to `passkey` or `provider` is refused, with a reason the owner can act on, unless:
+A move that could leave someone with no way to sign in is refused, with a reason the owner can act on.
+Moving to `any` from `provider` or `passkey` cannot. Any other move needs:
 
-- **The owner has that sign-in themself**: `409 owner_needs_passkey` or `409 owner_needs_provider`.
+- **The owner has that sign-in themself**: `409 owner_needs_passkey`, `409 owner_needs_password` or
+  `409 owner_needs_provider`. For `any` and `passkey_or_password` one of the two will do, and the
+  refusals are the passkey ones. A passkey the server has flagged does not count.
   Without one the owner would be locked out at their next sign-in. The owner adds a passkey with
   a claim link, as any member does. The `provider` guard applies only when a provider is
   configured.
 - **Every other member (banned ones aside) has it, or the owner says they can wait**:
-  `409 members_without_passkey` or `409 members_without_provider`, each with `count`. People
+  `409 members_without_passkey`, `409 members_without_password` or
+  `409 members_without_provider`, each with `count`. People
   without it cannot sign in until the owner gives them a claim link (`docs/auth-passkeys.md`).
   `allow_lockout: true` accepts that. The owner is not one of these members: their own state is
   the check above. The `provider` guard applies only when a provider is configured.
@@ -99,6 +106,8 @@ same request.
 | --- | --- | --- | --- |
 | **Convenience** | `full` | `everyone` | `provider` |
 | **Privacy** | `none` | `nobody` | `passkey` |
+
+Where no provider is configured, Convenience has `passkey`.
 
 **Convenience** is how the server worked before there was a setup. **Privacy** keeps the least the
 server can keep and still work. The server describes both, and every option, in plain words in
@@ -124,9 +133,9 @@ Both are one transaction with the choice: if the choice is refused, nothing is e
 
 Said plainly, because a privacy page that leaves things out is worse than none.
 
-- **There are no usernames.** A member has a display name, which is not unique and is not an
-  address, and signs in with a passkey or a provider account. Setup does not add handles, and the
-  server does not require or collect an email. Email exists only if a provider sent one and the
+- **There are no public usernames.** A member has a display name, which is not unique and is not an
+  address. Someone who signs in with a password has a username too, which no other member sees.
+  Setup does not add handles, and the server does not require or collect an email. Email exists only if a provider sent one and the
   owner chose `full`.
 - **It does not turn message encryption on or off.** What the server can read of messages and
   files is described in `docs/privacy/` and `docs/e2ee-text.md`; it does not depend on these
@@ -152,11 +161,12 @@ Owners only (`403 forbidden` for anyone else, `401` without a session).
 {
   "needed": true,
   "completed_at": null,
-  "current": {"provider_profile": "full", "activity_visibility": "everyone", "sign_in_methods": "provider"},
+  "current": {"provider_profile": "full", "activity_visibility": "everyone", "sign_in_methods": "passkey"},
   "deployment": {"passkeys": true, "sso": false},
   "counts": {"members": 1, "members_without_passkey": 1, "members_without_provider": 1,
-             "emails_stored": 2, "owner_has_passkey": false, "owner_has_provider": true},
-  "members": [{"user_id": "...", "display_name": "Bo", "passkey": false, "provider": false}],
+             "members_without_password": 1, "emails_stored": 2, "owner_has_passkey": false,
+             "owner_has_provider": true, "owner_has_password": false},
+  "members": [{"user_id": "...", "display_name": "Bo", "passkey": false, "provider": false, "password": false}],
   "presets": [
     {"id": "convenience", "title": "...", "summary": "...", "choices": {...}, "available": true},
     {"id": "privacy", "title": "...", "summary": "...", "choices": {...}, "available": true}
@@ -165,20 +175,20 @@ Owners only (`403 forbidden` for anyone else, `401` without a session).
     {"id": "provider_profile", "title": "...", "question": "...", "relevant": false,
      "options": [{"id": "full", "title": "...", "effect": "..."}]}
   ],
-  "always": ["There are no usernames. ...", "The server sends no analytics or crash reports anywhere."]
+  "always": ["There are no public usernames. ...", "The server sends no analytics or crash reports anywhere."]
 }
 ```
 
 `needed` is true until `completed_at` is set. `deployment` is what the server was started with.
 `counts` is what a choice would touch, so the page can say "3 members have no passkey yet" before
 the owner chooses. The owner is not a "member" in these numbers; their own state is
-`owner_has_passkey` and `owner_has_provider`. `members` is the number of non-banned memberships
-other than the caller's, and `members_without_passkey` and `members_without_provider` are counted
+`owner_has_passkey`, `owner_has_provider` and `owner_has_password`. `members` is the number of non-banned memberships
+other than the caller's, and `members_without_passkey`, `members_without_provider` and `members_without_password` are counted
 over those same people. `emails_stored` counts every member who has an address on file, the owner
 included (in the example, the owner and Bo). The `members` array lists those same people, by
 name, with which sign-ins each has, so the page can draw a checklist (an empty array on a server
 with only its owner). An option's
-`needs` lists what it depends on (`owner_has_provider`, `owner_has_passkey`).
+`needs` lists what it depends on (`owner_has_provider`, `owner_has_passkey`, `owner_has_password`).
 `relevant: false` means the choice has nothing to act on in this deployment; show it dimmed.
 
 ### `PUT /v1/setup`
@@ -205,13 +215,14 @@ applied. The reply:
 ```
 
 Refusals are `409` with `error` one of `owner_needs_passkey`, `members_without_passkey`,
-`owner_needs_provider`, `members_without_provider` (the two `members_` ones with `count`). A refusal changes nothing, including setup's "done".
+`owner_needs_provider`, `members_without_provider`, `owner_needs_password`, `members_without_password` (the `members_` ones with `count`). A refusal changes nothing, including setup's "done".
 
-To give the owner a passkey (`owner_needs_passkey`), a client calls `POST /v1/me/passkeys/link`, which returns `{"url"}` to open in the system browser. That call needs a session made in the last 10 minutes; an older one gets `403 recent_sign_in_required`, and the owner signs in again first.
+To give the owner a passkey or a password (`owner_needs_passkey`, `owner_needs_password`), a client calls `POST /v1/me/passkeys/link`, which returns `{"url"}` to open in the system browser. That call needs a session made in the last 10 minutes; an older one gets `403 recent_sign_in_required`, and the owner signs in again first.
 
 ### `POST /v1/setup/claim-links`
 
-Owners only. Makes a passkey claim link for each member named, to hand to people the owner is
+Owners only. Makes a claim link for each member named, which sets a passkey or a password, whichever
+the server takes, to hand to people the owner is
 about to leave without a sign-in they can use. The owner may name themself (a client offers "Add a
 passkey for me"), though the owner is not in `members`.
 
@@ -239,8 +250,9 @@ everything else that writes.
 
 `crates/api/tests/setup.rs` and, where passkeys are involved, `crates/api/tests/passkey.rs`:
 
-- a new server says setup is needed, offers every option (three for sign-in: `provider`, `any`,
-  `passkey`) with a sentence of effect, counts and lists the members other than the owner (none,
+- a new server says setup is needed, offers every option (for sign-in, `passkey`,
+  `passkey_or_password` and `password`, and `provider` and `any` where there is a provider) with a
+  sentence of effect, counts and lists the members other than the owner (none,
   on a new server) and says what the owner has, offers both presets as available, and lists
   `first_run_setup` in its capabilities;
 - only an owner may read or change the choices (a member and an admin with every permission are
@@ -267,8 +279,9 @@ everything else that writes.
 - going back to `provider`: refused while the owner has no provider sign-in, refused with a count
   of the other members who have none (banned ones aside), accepted with `allow_lockout`;
 - on a deployment with no provider configured, the owner with no provider identity applies a
-  preset that stores `provider`: it is accepted, `GET /v1/server` says `provider`, and
-  `POST /v1/auth/start` still opens the passkey page;
+  preset that asks for `provider`: it is accepted, `GET /v1/server` says `passkey`, and
+  `POST /v1/auth/start` opens the passkey page;
+- the same guards for `passkey_or_password` and `password` (`crates/api/tests/password.rs`);
 - setup is audited and emits `server.updated`.
 
 Not tested here: a client. tinyclient's Server Settings drive these endpoints, and its own tests

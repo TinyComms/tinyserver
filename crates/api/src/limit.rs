@@ -36,9 +36,17 @@ const JOIN_GLOBAL: usize = 30;
 static PASSKEY: LazyLock<Gate> = LazyLock::new(|| Gate::new(30, 600, WINDOW));
 /// The calls that take something to guess or spend: a recovery code, a claim link. Tight.
 static PASSKEY_SECRET: LazyLock<Gate> = LazyLock::new(|| Gate::new(8, 120, WINDOW));
+/// Signing in and up with a password: each try costs an Argon2 hash. Apart from the gate above,
+/// so someone who used up their tries here can still use a recovery code.
+static PASSWORD: LazyLock<Gate> = LazyLock::new(|| Gate::new(8, 120, WINDOW));
+/// Wrong passwords for one username, from any address. `password.rs` counts them, since the
+/// username is in the body. No shared cap, which would let one person stop everyone's sign-in;
+/// the gate above bounds how many usernames this holds.
+pub(crate) static USERNAME: LazyLock<Gate> =
+    LazyLock::new(|| Gate::new(10, usize::MAX, Duration::from_secs(15 * 60)));
 
-/// The gate for a passkey path, and a name for the log.
-fn passkey_gate(path: &str) -> Option<(&'static Gate, &'static str)> {
+/// The gate for a path of the built-in sign-in, and a name for the log.
+fn built_in_gate(path: &str) -> Option<(&'static Gate, &'static str)> {
     match path {
         "/v1/auth/passkey/recover/begin" | "/v1/auth/passkey/recover/finish" => {
             Some((&PASSKEY_SECRET, "/v1/auth/passkey/recover"))
@@ -46,12 +54,17 @@ fn passkey_gate(path: &str) -> Option<(&'static Gate, &'static str)> {
         "/v1/auth/passkey/claim/peek"
         | "/v1/auth/passkey/claim/begin"
         | "/v1/auth/passkey/claim/finish" => Some((&PASSKEY_SECRET, "/v1/auth/passkey/claim")),
+        "/v1/auth/password/recover/peek" | "/v1/auth/password/recover" => {
+            Some((&PASSKEY_SECRET, "/v1/auth/password/recover"))
+        }
+        "/v1/auth/password/claim" => Some((&PASSKEY_SECRET, "/v1/auth/password/claim")),
+        path if path.starts_with("/v1/auth/password/") => Some((&PASSWORD, "/v1/auth/password")),
         path if path.starts_with("/v1/auth/passkey/") => Some((&PASSKEY, "/v1/auth/passkey")),
         _ => None,
     }
 }
 
-struct Gate {
+pub(crate) struct Gate {
     per_key: usize,
     global_limit: usize,
     window: Duration,
@@ -70,7 +83,7 @@ impl Gate {
         }
     }
 
-    fn allow(&self, key: &str) -> bool {
+    pub(crate) fn allow(&self, key: &str) -> bool {
         let now = Instant::now();
         let mut keys = lock(&self.keys);
         let mut global = lock(&self.global_hits);
@@ -88,6 +101,11 @@ impl Gate {
         global.push(now);
         true
     }
+
+    /// Forgets what `key` has used.
+    pub(crate) fn forgive(&self, key: &str) {
+        lock(&self.keys).remove(key);
+    }
 }
 
 #[derive(Serialize)]
@@ -101,7 +119,7 @@ pub async fn guard(request: Request<Body>, next: Next) -> Response {
         (&Method::POST, "/v1/auth/token") => Some(&*TOKEN),
         (&Method::POST, HANDOFF_REDEEM) => Some(&*HANDOFF),
         (&Method::POST, "/v1/auth/join") => Some(&*JOIN),
-        (&Method::POST, path) => passkey_gate(path).map(|(gate, _)| gate),
+        (&Method::POST, path) => built_in_gate(path).map(|(gate, _)| gate),
         _ => None,
     };
     if let Some(gate) = gate {
@@ -115,7 +133,7 @@ pub async fn guard(request: Request<Body>, next: Next) -> Response {
                 "/v1/auth/token" => "/v1/auth/token",
                 HANDOFF_REDEEM => HANDOFF_REDEEM,
                 "/v1/auth/join" => "/v1/auth/join",
-                path => passkey_gate(path).map_or("unknown", |(_, route)| route),
+                path => built_in_gate(path).map_or("unknown", |(_, route)| route),
             };
             tracing::warn!(route, "rate limited");
             if request.uri().path() == "/v1/auth/join" {

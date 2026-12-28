@@ -45,6 +45,7 @@ pub fn routes(sign_in: SignIn) -> Router<PgPool> {
         .route("/v1/auth/backchannel-logout", post(backchannel_logout))
         // Passkeys are on in every deployment.
         .merge(crate::passkey::routes())
+        .merge(crate::password::routes())
         .layer(Extension(sign_in))
 }
 
@@ -139,27 +140,30 @@ async fn config(
 ) -> Result<Response, AuthApiError> {
     // `methods` stays `["oidc"]`: tinyclient runs the same browser flow for either, and an older
     // one must not meet a value it does not know.
-    // The passkey entry is listed unless the owner chose providers only, and the providers
-    // unless the owner chose passkeys only.
+    // The built-in entry is listed unless the owner chose providers only, and the providers only
+    // where the owner lets them in. Its id stays "passkey" whichever built-in ways are on: that
+    // is the word clients send back. The name is what their button says after "Continue with".
     let effective = effective(&pool, &sign_in).await?;
-    let passkey = (effective != db::SignInMethods::Provider).then_some(ProviderEntry {
+    let built_in = match effective {
+        db::SignInMethods::Provider => None,
+        db::SignInMethods::Any | db::SignInMethods::Passkey => Some("Passkey"),
+        db::SignInMethods::PasskeyOrPassword => Some("passkey or password"),
+        db::SignInMethods::Password => Some("username and password"),
+    };
+    let passkey = built_in.map(|name| ProviderEntry {
         id: crate::passkey::PROVIDER_ID,
-        name: "Passkey",
+        name,
     });
-    let providers = if effective == db::SignInMethods::Passkey {
-        &[]
-    } else {
+    let providers = if effective.takes_provider() {
         sign_in.providers()
+    } else {
+        &[]
     };
     Ok(Json(Config {
         methods: ["oidc"],
         // The name on the client's default button. Under `any` that button opens the passkey
         // page, so it says so; only under `provider` does it name the provider.
-        provider_name: if effective == db::SignInMethods::Provider {
-            sign_in.provider_name()
-        } else {
-            "Passkey"
-        },
+        provider_name: built_in.unwrap_or_else(|| sign_in.provider_name()),
         providers: passkey
             .into_iter()
             .chain(providers.iter().map(|provider| ProviderEntry {
@@ -182,12 +186,14 @@ async fn start(
     })?;
     let invite = body.invite.as_deref().filter(|invite| !invite.is_empty());
     // What the owner chose decides where sign-in goes. With no provider configured it is always
-    // the passkey page.
+    // the page of the built-in sign-in.
     let effective = effective(&pool, &sign_in).await?;
     let asked_for_passkey = body.provider.as_deref() == Some(crate::passkey::PROVIDER_ID);
     let (passkey_page, provider) = match effective {
         // The page is the only way in; a provider the client names is ignored.
-        db::SignInMethods::Passkey => (true, None),
+        db::SignInMethods::Passkey
+        | db::SignInMethods::PasskeyOrPassword
+        | db::SignInMethods::Password => (true, None),
         // The page first, with the default provider kept for its "instead" link, unless the
         // client names a provider to go straight to.
         db::SignInMethods::Any if body.provider.is_none() || asked_for_passkey => {
@@ -488,10 +494,11 @@ async fn callback(
             return back(Outcome::Error("failed"));
         }
     };
-    // Passkeys only: a provider has proved who this is, and the community does not take it.
+    // Built-in sign-in only: a provider has proved who this is, and the community does not take
+    // it. Clients know that refusal by the name it had when passkeys were the only other way.
     let mode = match effective(&pool, &sign_in).await {
-        Ok(db::SignInMethods::Passkey) => {
-            tracing::info!(provider = %provider.id(), "sign-in refused: passkeys only");
+        Ok(mode) if !mode.takes_provider() => {
+            tracing::info!(provider = %provider.id(), "sign-in refused: no provider sign-in");
             return back(Outcome::Error("passkey_only"));
         }
         Ok(mode) => mode,
@@ -587,18 +594,15 @@ async fn callback(
     }
 }
 
-/// How members sign in right now: what the owner chose, except that a deployment with no
-/// provider can only use passkeys.
+/// How members sign in right now: what the owner chose, except that a choice which lets a
+/// provider in means passkeys where there is no provider.
 pub(crate) async fn effective(
     pool: &PgPool,
     sign_in: &SignIn,
 ) -> Result<db::SignInMethods, AuthApiError> {
-    if !sign_in.has_providers() {
-        return Ok(db::SignInMethods::Passkey);
-    }
     db::posture(pool)
         .await
-        .map(|posture| posture.sign_in_methods)
+        .map(|posture| posture.sign_in_methods.in_force(sign_in.has_providers()))
         .map_err(|error| {
             tracing::warn!(%error, "sign-in choices not read");
             AuthApiError::Unavailable

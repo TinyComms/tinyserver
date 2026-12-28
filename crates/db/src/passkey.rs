@@ -54,7 +54,7 @@ pub enum PasskeyError {
     Database(#[from] DbError),
 }
 
-fn from_pg(error: sqlx::Error) -> PasskeyError {
+pub(crate) fn from_pg(error: sqlx::Error) -> PasskeyError {
     let code = error
         .as_database_error()
         .and_then(|db| db.code().map(|code| code.to_string()));
@@ -119,7 +119,7 @@ pub fn recovery_hash(code: &str) -> Option<[u8; 32]> {
     Some(hasher.finalize().into())
 }
 
-fn code_hashes(codes: &[String]) -> Result<Vec<Vec<u8>>, PasskeyError> {
+pub(crate) fn code_hashes(codes: &[String]) -> Result<Vec<Vec<u8>>, PasskeyError> {
     codes
         .iter()
         .map(|code| {
@@ -339,7 +339,7 @@ async fn insert_in(
     Ok(())
 }
 
-async fn seed_in(
+pub(crate) async fn seed_in(
     tx: &mut Transaction<'_, Postgres>,
     user_id: &str,
     hashes: &[Vec<u8>],
@@ -353,7 +353,7 @@ async fn seed_in(
     Ok(seeded)
 }
 
-async fn attach_in(
+pub(crate) async fn attach_in(
     tx: &mut Transaction<'_, Postgres>,
     user_id: &str,
     subject: &str,
@@ -788,6 +788,8 @@ pub struct RosterRow {
     pub joined_at: String,
     pub last_seen_at: Option<String>,
     pub passkeys: i64,
+    /// Whether they have a username and password.
+    pub password: bool,
     pub banned: bool,
     /// The issuers this account can sign in through.
     pub issuers: Vec<String>,
@@ -805,6 +807,7 @@ type RosterTuple = (
     Option<String>,
     i64,
     bool,
+    bool,
     Vec<String>,
     Vec<String>,
 );
@@ -815,6 +818,7 @@ pub async fn roster(pool: &PgPool) -> Result<Vec<RosterRow>, DbError> {
         "SELECT u.id::text, u.display_name, u.email, app_member_role(u.id), m.created_at::text,
                 m.last_seen_at::text,
                 (SELECT count(*) FROM passkey_credentials c WHERE c.user_id = u.id),
+                EXISTS (SELECT 1 FROM password_credentials c WHERE c.user_id = u.id),
                 app_banned(u.id),
                 coalesce((SELECT array_agg(DISTINCT i.issuer ORDER BY i.issuer)
                           FROM user_identities i WHERE i.user_id = u.id), '{}'),
@@ -838,6 +842,7 @@ pub async fn roster(pool: &PgPool) -> Result<Vec<RosterRow>, DbError> {
                 joined_at,
                 last_seen_at,
                 passkeys,
+                password,
                 banned,
                 issuers,
                 identities,
@@ -849,6 +854,7 @@ pub async fn roster(pool: &PgPool) -> Result<Vec<RosterRow>, DbError> {
                 joined_at,
                 last_seen_at,
                 passkeys,
+                password,
                 banned,
                 issuers,
                 identities,

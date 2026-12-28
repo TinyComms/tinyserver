@@ -191,7 +191,7 @@ The product goal is "enforceable by architecture". This table says which parts o
 | The server cannot read text already stored in a conversation that is later upgraded | Nothing for those rows. New posts after `POST /v1/conversations/{id}/e2ee` are MLS ciphertext | **Not done** for the old rows: they stay plaintext. New messages and files after the upgrade are covered by the row above |
 | A member sees only channels they may view | Row-level security, definer functions, outbox audience (`0013`) | Implemented, tested |
 | The runtime role cannot bypass row-level security or change schema | `app_runtime` is `NOSUPERUSER NOBYPASSRLS`; owner password only in `tinyserver-init` | Implemented, tested (`deploy/tests/isolation.sh`, `roles.sh`; shell checks, Docker, not in CI) |
-| No passwords, no password database | `0004_oidc.sql` drops `password_hash`; sign-in is OIDC | Implemented |
+| No passwords unless the owner allows them, and then only Argon2id hashes the runtime role cannot select from | `0066_password_sign_in.sql`; sign-in is a passkey or OIDC otherwise | Implemented, tested (`crates/api/tests/password.rs`) |
 | Tokens are not stored | `sessions.token_hash`, `invites.token_hash`, `bots.token_hash`, `auth_*` store SHA-256 | Implemented (schema); no test asserts it |
 | No IP address in the database | No column holds one (`0001`..`0016`) | Implemented (schema); no test asserts it |
 | IP address not in default logs | `peer` field dropped on the operator sink; ring only with `TINYSERVER_LOG_PEER_IP=on` | Implemented, tested (`peer_is_operator_blind_and_ring_gated`) |

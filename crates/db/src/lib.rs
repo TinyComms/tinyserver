@@ -22,6 +22,7 @@ mod moderation;
 mod operator;
 mod outbox;
 mod passkey;
+mod password;
 pub mod perm;
 mod reports;
 mod roles;
@@ -111,6 +112,10 @@ pub use passkey::{
     subject_of, take_ceremony, Ceremony, Claim, Face, Found, NewCeremony, NewCredential,
     PasskeyAttach, PasskeyError, PasskeyRow, PendingPeek, Recovery, Retired, RosterRow, Signup,
     UpgradePeek, CEREMONY_SECS, CONTINUE_SECS, PASSKEY_ISSUER, RECOVERY_CODES,
+};
+pub use password::{
+    claim_with_password, find_password, recover_with_password, signup_with_password, username_of,
+    username_taken, FoundPassword, NewPassword, PasswordClaim, PasswordRecovery, PasswordSignup,
 };
 pub use reports::{
     file_report, get_report, list_reports, retention_days, retention_days_from, update_report,
