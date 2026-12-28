@@ -1,5 +1,5 @@
 //! `tinyserver auth`: the operator's side of moving a community from an identity provider to
-//! passkeys. Everything here runs as the database owner through `DATABASE_URL_MIGRATE`, like
+//! the built-in sign-in. Everything here runs as the database owner through `DATABASE_URL_MIGRATE`, like
 //! `identities` and `relink-identity`, and none of it needs the provider to be running.
 //!
 //! Files that hold claim links or member emails are made with mode 0600 where the system has
@@ -23,14 +23,14 @@ pub enum AuthCommand {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Make a one-time link for each chosen member that lets them set up a passkey on their
-    /// existing account. They keep their id, roles, messages and device keys. The links go into
+    /// Make a one-time link for each chosen member that lets them set up a passkey, or a username
+    /// and password where the server takes them, on their existing account. They keep their id, roles, messages and device keys. The links go into
     /// a file; hand each person only their own.
     ClaimLinks {
         /// A member's id, from `auth status` or `auth export-members`. Repeat for several.
         #[arg(long = "user")]
         users: Vec<String>,
-        /// Every member who has no passkey yet.
+        /// Every member who has no passkey and no password yet.
         #[arg(long)]
         all_unclaimed: bool,
         /// How long a link works, 1 to 90 days.
@@ -41,7 +41,7 @@ pub enum AuthCommand {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Say how many members have a passkey, and who does not. Changes nothing.
+    /// Say how many members have a passkey or a password, and who has neither. Changes nothing.
     Status,
     /// Remove the identity-provider identities of members who have a working passkey and a
     /// recovery code, so the provider can no longer sign them in. Says what it would do unless
@@ -143,6 +143,7 @@ async fn export_members(pool: &db::PgPool, out: &Path) -> anyhow::Result<()> {
         "banned",
         "signs_in_with",
         "identities",
+        "password",
     ]);
     for member in &members {
         text.push_str(&row(&[
@@ -156,6 +157,7 @@ async fn export_members(pool: &db::PgPool, out: &Path) -> anyhow::Result<()> {
             if member.banned { "yes" } else { "no" },
             &member.issuers.join(","),
             &member.identities.join(";"),
+            if member.password { "yes" } else { "no" },
         ]));
     }
     write_private(out, &text)?;
@@ -186,7 +188,9 @@ async fn claim_links(
     let chosen: Vec<&db::RosterRow> = if all_unclaimed {
         members
             .iter()
-            .filter(|member| member.passkeys == 0 && !member.banned && member.role.is_some())
+            .filter(|member| {
+                member.passkeys == 0 && !member.password && !member.banned && member.role.is_some()
+            })
             .collect()
     } else {
         let mut found = Vec::new();
@@ -200,7 +204,7 @@ async fn claim_links(
         found
     };
     if chosen.is_empty() {
-        println!("Everyone already has a passkey. No links made.");
+        println!("Everyone already has a passkey or a password. No links made.");
         return Ok(());
     }
     let made = write_links(out, &chosen, public, move |id: String| async move {
@@ -301,14 +305,19 @@ async fn status(pool: &db::PgPool) -> anyhow::Result<()> {
         .iter()
         .filter(|member| !member.banned && member.passkeys > 0)
         .count();
+    let passwords = members
+        .iter()
+        .filter(|member| !member.banned && member.password)
+        .count();
     let without: Vec<&db::RosterRow> = members
         .iter()
-        .filter(|member| !member.banned && member.passkeys == 0)
+        .filter(|member| !member.banned && member.passkeys == 0 && !member.password)
         .collect();
     println!("Members: {}", members.len());
-    println!("  with a passkey: {with}");
-    println!("  without one:    {}", without.len());
-    println!("  banned:         {banned}");
+    println!("  with a passkey:  {with}");
+    println!("  with a password: {passwords}");
+    println!("  with neither:    {}", without.len());
+    println!("  banned:          {banned}");
     for member in without {
         println!(
             "  - {}  {}  (signs in with: {})",
@@ -370,6 +379,7 @@ mod tests {
             joined_at: "2026-01-01".to_string(),
             last_seen_at: None,
             passkeys: 0,
+            password: false,
             banned: false,
             issuers: Vec::new(),
             identities: Vec::new(),

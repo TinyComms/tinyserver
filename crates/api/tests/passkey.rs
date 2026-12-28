@@ -2323,7 +2323,10 @@ async fn passkeys_only_waits_for_the_owner_to_have_a_passkey_and_for_members_to_
         assert_eq!(body["error"], "members_without_passkey");
         assert_eq!(body["count"], 1);
         let setup = get_setup(&app, &owner_token).await;
-        assert_eq!(setup["current"]["sign_in_methods"], "provider");
+        // Shown as what it comes to without a provider, and stored as it was.
+        assert_eq!(setup["current"]["sign_in_methods"], "passkey");
+        let stored = db::posture(&db.runtime).await.expect("posture");
+        assert_eq!(stored.sign_in_methods, db::SignInMethods::Provider);
         assert_eq!(
             setup["current"]["provider_profile"], "full",
             "a refused request changed a choice"

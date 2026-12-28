@@ -21,6 +21,7 @@ mod observe;
 mod oidc;
 mod operator;
 mod passkey;
+mod password;
 mod reports;
 mod scan_clamd;
 mod session;

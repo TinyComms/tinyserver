@@ -582,11 +582,11 @@ async fn sign_in() -> anyhow::Result<api::SignIn> {
     let rp_id = env_var("TINYSERVER_PASSKEY_RP_ID").ok();
     let passkeys = api::Passkeys::new(&public_url, &name, rp_id.as_deref())
         .map_err(|error| passkeys_refused(&public_url, &error.to_string()))?;
-    // Without a provider configured, passkeys are the only way in and nothing is contacted.
+    // Without a provider configured, sign-in is built in and nothing is contacted.
     if !providers_configured() {
         let sign_in = api::SignIn::passkey_only(&public_url, session_days, passkeys)
             .map_err(|error| anyhow::anyhow!("sign-in: {error}"))?;
-        tracing::info!("sign-in ready: passkeys only");
+        tracing::info!("sign-in ready: built in, no provider");
         return Ok(sign_in);
     }
     let config = api::SignInConfig {
@@ -642,7 +642,7 @@ async fn sign_in_warnings(pool: &PgPool, sign_in: &api::SignIn) {
     if !providers_configured() {
         if old_auth.is_some() {
             tracing::warn!(
-                "TINYSERVER_AUTH is no longer read: with no provider configured, passkeys are the only way in"
+                "TINYSERVER_AUTH is no longer read: with no provider configured, members sign in with the built-in methods the owner chose"
             );
         }
         return;

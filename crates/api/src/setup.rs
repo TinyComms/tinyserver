@@ -61,9 +61,66 @@ pub fn routes(deployment: Deployment, public_url: String) -> Router<PgPool> {
         .layer(Extension(PublicUrl(public_url)))
 }
 
+/// How members may sign in here. The two ways through a provider are listed only where there is
+/// one.
+fn sign_in_options(deployment: &Deployment) -> Vec<Value> {
+    let name = deployment.provider_name.as_str();
+    let others = if deployment.sso {
+        format!("People who only have a {name} account cannot")
+    } else {
+        "Anyone without one cannot".to_string()
+    };
+    let mut options = Vec::new();
+    if deployment.sso {
+        options.push(json!({
+            "id": "provider",
+            "title": format!("Through {name} only"),
+            "effect": format!(
+                "Members sign in through {name} and nothing else. Passkeys already made keep \
+                 working but aren't offered."
+            ),
+            "needs": ["owner_has_provider"]
+        }));
+        options.push(json!({
+            "id": "any",
+            "title": format!("Passkeys, or through {name}"),
+            "effect": format!(
+                "Members may sign in with a passkey or through {name}. The sign-in page offers \
+                 both."
+            ),
+            "needs": []
+        }));
+    }
+    options.push(json!({
+        "id": "passkey",
+        "title": "Passkeys only",
+        "effect": format!(
+            "Members sign in with a passkey and nothing else. {others} sign in until you give \
+             them a link to set one up. Sessions already open carry on."
+        ),
+        "needs": ["owner_has_passkey"]
+    }));
+    options.push(json!({
+        "id": "passkey_or_password",
+        "title": "Passkeys, or username and password",
+        "effect": "Each member picks a passkey or a username and password when they join, and \
+                   may have both. The server keeps a hash of the password, never the password.",
+        "needs": []
+    }));
+    options.push(json!({
+        "id": "password",
+        "title": "Username and password only",
+        "effect": format!(
+            "Members sign in with a username and password, and passkeys stop working. {others} \
+             sign in until you give them a link to set one up. Sessions already open carry on."
+        ),
+        "needs": ["owner_has_password"]
+    }));
+    options
+}
+
 /// What the owner is told about one choice, option by option.
 fn choices(deployment: &Deployment) -> Value {
-    let name = deployment.provider_name.as_str();
     json!([
         {
             "id": "provider_profile",
@@ -121,50 +178,33 @@ fn choices(deployment: &Deployment) -> Value {
             "id": "sign_in_methods",
             "title": "How members sign in",
             "question": "Which sign-in methods should the server accept?",
-            "relevant": deployment.sso,
-            "options": [
-                {
-                    "id": "provider",
-                    "title": format!("Through {name} only"),
-                    "effect": format!(
-                        "Members sign in through {name} and nothing else. Passkeys already \
-                         made keep working but aren't offered."
-                    ),
-                    "needs": ["owner_has_provider"]
-                },
-                {
-                    "id": "any",
-                    "title": format!("Passkeys, or through {name}"),
-                    "effect": format!(
-                        "Members may sign in with a passkey or through {name}. The sign-in \
-                         page offers both."
-                    ),
-                    "needs": []
-                },
-                {
-                    "id": "passkey",
-                    "title": "Passkeys only",
-                    "effect": format!(
-                        "Members sign in with a passkey and nothing else. People who only \
-                         have a {name} account cannot sign in until you give them a link to \
-                         add a passkey. Sessions already open carry on."
-                    ),
-                    "needs": ["owner_has_passkey"]
-                }
-            ]
+            "relevant": true,
+            "options": sign_in_options(deployment)
         }
     ])
 }
 
-fn presets() -> Value {
+fn presets(deployment: &Deployment) -> Value {
+    // With no provider, how the server worked before this setup was with passkeys.
+    let mut convenience = Preset::Convenience.posture();
+    if !deployment.sso {
+        convenience.sign_in_methods = SignInMethods::Passkey;
+    }
+    let through = if deployment.sso {
+        "through your sign-in provider"
+    } else {
+        "with passkeys"
+    };
     json!([
         {
             "id": "convenience",
             "title": "Convenience",
-            "summary": "Easiest to run, and how the server worked before this setup. Names and \
-                        email addresses from sign-in are kept, everyone sees when others were \
-                        last online, and members sign in through your sign-in provider.",
-            "choices": Preset::Convenience.posture(),
+            "summary": format!(
+                "Easiest to run, and how the server worked before this setup. Names and email \
+                 addresses from sign-in are kept, everyone sees when others were last online, \
+                 and members sign in {through}."
+            ),
+            "choices": convenience,
             "available": true
         },
         {
@@ -182,8 +222,8 @@ fn presets() -> Value {
 /// Facts that hold whatever is chosen, so the owner is not left to guess.
 fn always() -> Value {
     json!([
-        "There are no usernames. A member has a display name, which is not unique, and signs in \
-         with a passkey or through a sign-in provider.",
+        "There are no public usernames. A member has a display name, which is not unique. Where \
+         the server takes passwords, a member also has a username, which no other member sees.",
         "The server sends no analytics or crash reports anywhere."
     ])
 }
@@ -194,7 +234,8 @@ async fn show(
     Extension(deployment): Extension<Deployment>,
 ) -> Result<Json<Value>, SetupFailure> {
     let caller = caller(&pool, &headers).await?;
-    let state = db::setup_state(&pool, &caller).await?;
+    let mut state = db::setup_state(&pool, &caller).await?;
+    state.posture.sign_in_methods = state.posture.sign_in_methods.in_force(deployment.sso);
     let members = db::setup_members(&pool, &caller).await?;
     let device_handoff = db::device_handoff_enabled(&pool).await.map_err(|error| {
         tracing::warn!(%error, "device handoff setting not read");
@@ -212,9 +253,11 @@ async fn show(
             "members_without_provider": state.members_without_provider,
             "owner_has_passkey": state.owner_has_passkey,
             "owner_has_provider": state.owner_has_provider,
+            "members_without_password": state.members_without_password,
+            "owner_has_password": state.owner_has_password,
         },
         "members": members,
-        "presets": presets(),
+        "presets": presets(&deployment),
         "choices": choices(&deployment),
         "always": always(),
         // Whether a signed-in device may hand a new device a session. On unless the owner turned
@@ -239,7 +282,7 @@ struct ApplyBody {
     /// Remove the email address of every member. One way.
     #[serde(default)]
     erase_emails: bool,
-    /// Choose passkeys only although some members have no passkey yet.
+    /// Change how members sign in although some of them cannot sign in that way yet.
     #[serde(default)]
     allow_lockout: bool,
     /// Allow or refuse device handoff. Turning it off ends every grant in flight.
@@ -268,7 +311,8 @@ async fn apply(
 ) -> Result<Json<db::Applied>, SetupFailure> {
     let caller = caller(&pool, &headers).await?;
     let Json(body) = body.map_err(|_| SetupFailure::Api(ApiError::Invalid))?;
-    let applied = db::apply_setup(&pool, &caller, &body.change(), deployment.sso).await?;
+    let mut applied = db::apply_setup(&pool, &caller, &body.change(), deployment.sso).await?;
+    applied.settings.sign_in_methods = applied.settings.sign_in_methods.in_force(deployment.sso);
     tracing::info!(
         user_id = %caller.user_id,
         provider_profile = applied.settings.provider_profile.as_str(),
@@ -296,9 +340,9 @@ struct ClaimLinksBody {
     days: Option<i32>,
 }
 
-/// Passkey claim links for the members named, so the owner can hand each person theirs. The
-/// token is in the URL's fragment and the server keeps only its hash, so the links are shown
-/// once here and never listed. Any id that is not a current member refuses the whole request.
+/// Claim links for the members named, so the owner can hand each person theirs. A link sets a
+/// passkey or a password, whichever the server takes. The token is in the URL's fragment and the
+/// server keeps only its hash, so the links are shown once here and never listed. Any id that is not a current member refuses the whole request.
 async fn claim_links(
     State(pool): State<PgPool>,
     headers: HeaderMap,
@@ -346,6 +390,8 @@ enum SetupFailure {
     MembersWithoutPasskey(i32),
     OwnerNeedsProvider,
     MembersWithoutProvider(i32),
+    OwnerNeedsPassword,
+    MembersWithoutPassword(i32),
 }
 
 impl From<ApiError> for SetupFailure {
@@ -362,6 +408,8 @@ impl From<SetupError> for SetupFailure {
             SetupError::MembersWithoutPasskey(count) => Self::MembersWithoutPasskey(count),
             SetupError::OwnerNeedsProvider => Self::OwnerNeedsProvider,
             SetupError::MembersWithoutProvider(count) => Self::MembersWithoutProvider(count),
+            SetupError::OwnerNeedsPassword => Self::OwnerNeedsPassword,
+            SetupError::MembersWithoutPassword(count) => Self::MembersWithoutPassword(count),
             SetupError::NoSuchMember => Self::BadRequest,
             SetupError::Community(error) => Self::Api(lift(error)),
         }
@@ -384,6 +432,10 @@ impl IntoResponse for SetupFailure {
             Self::OwnerNeedsProvider => conflict(json!({"error": "owner_needs_provider"})),
             Self::MembersWithoutProvider(count) => {
                 conflict(json!({"error": "members_without_provider", "count": count}))
+            }
+            Self::OwnerNeedsPassword => conflict(json!({"error": "owner_needs_password"})),
+            Self::MembersWithoutPassword(count) => {
+                conflict(json!({"error": "members_without_password", "count": count}))
             }
         }
     }
@@ -435,13 +487,45 @@ mod tests {
         assert_eq!(change, SetupChange::default());
     }
 
+    fn deployment(sso: bool) -> Deployment {
+        Deployment {
+            passkeys: true,
+            sso,
+            provider_name: "Acme".to_string(),
+        }
+    }
+
+    fn sign_in_ids(sso: bool) -> Vec<String> {
+        sign_in_options(&deployment(sso))
+            .iter()
+            .map(|option| option["id"].as_str().expect("id").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn ways_through_a_provider_are_offered_only_where_there_is_one() {
+        assert_eq!(
+            sign_in_ids(false),
+            ["passkey", "passkey_or_password", "password"]
+        );
+        assert_eq!(
+            sign_in_ids(true),
+            [
+                "provider",
+                "any",
+                "passkey",
+                "passkey_or_password",
+                "password"
+            ]
+        );
+        let words =
+            json!([choices(&deployment(false))[2], presets(&deployment(false)),]).to_string();
+        assert!(!words.contains("Acme"), "{words}");
+    }
+
     #[test]
     fn every_option_the_outline_offers_is_one_the_server_accepts() {
-        let deployment = Deployment {
-            passkeys: true,
-            sso: true,
-            provider_name: "Acme".to_string(),
-        };
+        let deployment = deployment(true);
         for choice in choices(&deployment).as_array().expect("choices") {
             let id = choice["id"].as_str().expect("id");
             for option in choice["options"].as_array().expect("options") {
@@ -459,7 +543,7 @@ mod tests {
 
     #[test]
     fn a_preset_in_the_outline_is_the_posture_it_applies() {
-        for preset in presets().as_array().expect("presets") {
+        for preset in presets(&deployment(true)).as_array().expect("presets") {
             let posture: Posture = match preset["id"].as_str().expect("id") {
                 "convenience" => Preset::Convenience.posture(),
                 "privacy" => Preset::Privacy.posture(),
@@ -467,11 +551,14 @@ mod tests {
             };
             assert_eq!(preset["choices"], json!(posture));
         }
+        // Applying it where there is no provider stores passkeys, so that is what is shown.
+        let alone = presets(&deployment(false));
+        assert_eq!(alone[0]["choices"]["sign_in_methods"], "passkey");
     }
 
     #[test]
     fn both_presets_are_always_offered() {
-        for preset in presets().as_array().expect("presets") {
+        for preset in presets(&deployment(true)).as_array().expect("presets") {
             assert_eq!(preset["available"], true);
             assert!(preset.get("unavailable").is_none());
         }

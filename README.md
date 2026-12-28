@@ -30,7 +30,7 @@ The project is early.
 
 ## Sign-in
 
-tinyserver keeps no passwords. It is a confidential client of one or more OpenID Connect providers. A person is the issuer and subject in a verified ID token. Email never links accounts, and the same person at two providers is two accounts.
+tinyserver signs people in by itself with a passkey, and with a username and password if the owner allows one ([`docs/auth-passkeys.md`](docs/auth-passkeys.md)). It keeps an Argon2id hash, never the password. It can also be a confidential client of one or more OpenID Connect providers. There, a person is the issuer and subject in a verified ID token. Email never links accounts, and the same person at two providers is two accounts.
 
 [tinyclient](https://tinyclient.io) opens the system browser. This server keeps the pending sign-in for 10 minutes, exchanges the provider's code with its own secret and its own PKCE verifier, checks the ID token, and sends the browser on to tinyclient's loopback listener with a one-time code. That code lasts 60 seconds and works once. tinyclient trades it, with its own verifier, for a session.
 

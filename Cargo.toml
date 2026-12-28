@@ -17,6 +17,8 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
+# Password hashing, Argon2id. RustCrypto's, the version webauthn-rs already links.
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }
 axum = "0.8"
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }

@@ -107,7 +107,7 @@ row_before=$(key_row "$base")
 say '2. compose.passkey.yml over it (docs/auth-passkeys.md, step 9)'
 compose "$passkey" up -d --no-build
 serving "$passkey" 'passkeys only'
-compose "$passkey" logs --no-color tinyserver | grep -Fq 'sign-in ready: passkeys only' ||
+compose "$passkey" logs --no-color tinyserver | grep -Fq 'sign-in ready: built in, no provider' ||
     die 'the server did not start without a provider'
 [ "$(compose "$passkey" exec -T tinyserver printenv TINYSERVER_E2EE_KEY_FILE)" = "$key" ] ||
     die 'TINYSERVER_E2EE_KEY_FILE is not what compose.yml set'

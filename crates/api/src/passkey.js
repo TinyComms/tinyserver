@@ -8,6 +8,7 @@
   var busy = false;
   var cont = '';
   var token = '';
+  var canPasskey = !!(window.PublicKeyCredential && navigator.credentials);
 
   function $(id) {
     return document.getElementById(id);
@@ -25,7 +26,7 @@
       if (id === 'go' || id === 'copy-codes' || id === 'download-codes') {
         continue;
       }
-      all[i].disabled = disabled;
+      all[i].disabled = disabled || (!canPasskey && all[i].hasAttribute('data-passkey'));
     }
   }
 
@@ -62,8 +63,16 @@
     banned: 'This account is not allowed in.',
     flagged: 'This passkey was turned off because it looked copied. Use a recovery code.',
     slow_down: 'Too many tries. Wait a minute and try again.',
+    too_many_tries: 'Too many tries for that username. Wait 15 minutes, or use another way in.',
+    wrong_password: 'Wrong username or password.',
+    bad_username: 'A username is 3 to 32 letters, numbers, dots, dashes or underscores.',
+    username_taken: 'Someone here already has that username. Pick another.',
+    password_length: 'A password is 12 to 128 characters long.',
+    password_has_username: 'Your password contains your username. Pick another password.',
+    passwords_off: 'This server does not take passwords any more. Go back to Tiny and start again.',
+    offline: 'The server could not be reached. Try again.',
     busy: 'The server is busy. Try again in a moment.',
-    passkeys_off: 'This server now signs people in through its provider. Go back to Tiny and start again.',
+    passkeys_off: 'This server does not take passkeys any more. Go back to Tiny and start again.',
     read_only: 'This server is read-only right now, so nobody can join. Try again later.'
   };
 
@@ -105,8 +114,12 @@
       body: JSON.stringify(body),
       credentials: 'omit',
       cache: 'no-store'
+    }).catch(function () {
+      throw { error: 'offline' };
     }).then(function (response) {
-      return response.json().then(function (json) {
+      return response.json().catch(function () {
+        throw { error: 'unavailable' };
+      }).then(function (json) {
         if (!response.ok) {
           throw json;
         }
@@ -167,6 +180,9 @@
   // except through textContent.
   function showCodes(intro, codes, onGo) {
     $('form').hidden = true;
+    if ($('reset')) {
+      $('reset').hidden = true;
+    }
     $('codes').hidden = false;
     $('codes-intro').textContent = intro;
     var hasCodes = codes && codes.length > 0;
@@ -261,10 +277,96 @@
     });
   }
 
-  function signUp() {
+  // What a form holds, or null once the person was told what to fix. The password is put in one
+  // Unicode form, so an accent typed on another system is the same password.
+  function typed(id, choosing) {
+    var username = $(id + '-username').value.trim().toLowerCase();
+    var password = $(id + '-password').value.normalize('NFKC');
+    var problem = '';
+    if (!username || !password) {
+      problem = 'Type a username and a password.';
+    } else if (choosing && !/^[a-z0-9._-]{3,32}$/.test(username)) {
+      problem = problems.bad_username;
+    } else if (choosing && Array.from(password).length < 12) {
+      problem = problems.password_length;
+    }
+    if (problem) {
+      say(problem, true);
+      return null;
+    }
+    return { username: username, password: password };
+  }
+
+  // A form that this page's script sends, so Enter and password managers work as they do on any
+  // sign-in form.
+  function bindForm(id, handler) {
+    var form = $(id);
+    if (!form) {
+      return;
+    }
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      handler();
+    });
+    $(id + '-show').addEventListener('change', function () {
+      $(id + '-password').type = this.checked ? 'text' : 'password';
+    });
+  }
+
+  function toCodes(intro) {
+    return function (result) {
+      cont = result.cont;
+      showCodes(intro, result.codes, function () {
+        leave('/v1/auth/passkey/continue');
+      });
+    };
+  }
+
+  function passwordSignIn() {
+    var given = typed('password-login', false);
+    if (!given) {
+      return;
+    }
+    run('Signing in…', function () {
+      return post('/v1/auth/password/login', {
+        state: state,
+        username: given.username,
+        password: given.password
+      }).then(function (result) {
+        say('Signed in. Going back to Tiny…', false);
+        location.assign(result.redirect);
+      });
+    });
+  }
+
+  function yourName() {
     var name = $('name').value.trim();
     if (!name) {
       say('Choose the name other people will see.', true);
+      $('name').focus();
+    }
+    return name;
+  }
+
+  function passwordSignUp() {
+    var name = yourName();
+    var given = name && typed('password-signup', true);
+    if (!given) {
+      return;
+    }
+    run('Making your account…', function () {
+      return post('/v1/auth/password/signup', {
+        state: state,
+        display_name: name,
+        username: given.username,
+        password: given.password
+      }).then(toCodes('Your account is ready. Save these recovery codes somewhere safe, such as a password manager.'));
+    });
+  }
+
+  function signUp() {
+    var name = yourName();
+    if (!name) {
       return;
     }
     run('Waiting for your passkey…', function () {
@@ -276,13 +378,23 @@
             credential: made(credential)
           });
         });
-      }).then(function (result) {
-        cont = result.cont;
-        showCodes('Your account is ready. Save these recovery codes somewhere safe, such as a password manager.', result.codes, function () {
-          leave('/v1/auth/passkey/continue');
-        });
-      });
+      }).then(toCodes('Your account is ready. Save these recovery codes somewhere safe, such as a password manager.'));
     });
+  }
+
+  function codeUsed(what) {
+    return function (result) {
+      var left = result.codes_left;
+      toCodes(what + ' and that code is used up. You have ' + left + ' recovery code' + (left === 1 ? '' : 's') + ' left. Make a fresh set in Tiny when you can.')({ cont: result.cont, codes: [] });
+    };
+  }
+
+  // Someone who has a username keeps it unless they type another.
+  function known(id, username) {
+    var field = $(id + '-username');
+    if (field && username) {
+      field.value = username;
+    }
   }
 
   function recover() {
@@ -291,6 +403,40 @@
       say('Type a recovery code.', true);
       return;
     }
+    if (!$('reset')) {
+      recoverPasskey();
+      return;
+    }
+    run('Checking the code…', function () {
+      return post('/v1/auth/password/recover/peek', { state: state, code: code }).then(function (who) {
+        $('reset-who').textContent = 'That code works. Choose how ' + who.name + ' signs in from now on.';
+        known('recovery', who.username);
+        $('form').hidden = true;
+        $('reset').hidden = false;
+        busy = false;
+        buttons(false);
+        say('', false);
+      });
+    });
+  }
+
+  function recoverPassword() {
+    var given = typed('recovery', true);
+    if (!given) {
+      return;
+    }
+    run('Saving your password…', function () {
+      return post('/v1/auth/password/recover', {
+        state: state,
+        code: $('code').value.trim(),
+        username: given.username,
+        password: given.password
+      }).then(codeUsed('Your new password is saved'));
+    });
+  }
+
+  function recoverPasskey() {
+    var code = $('code').value.trim();
     run('Checking the code…', function () {
       return post('/v1/auth/passkey/recover/begin', { state: state, code: code }).then(function (begun) {
         say('Waiting for your new passkey…', false);
@@ -302,13 +448,41 @@
             credential: made(credential)
           });
         });
-      }).then(function (result) {
-        cont = result.cont;
-        var left = result.codes_left;
-        showCodes('Your new passkey is made and that code is used up. You have ' + left + ' recovery code' + (left === 1 ? '' : 's') + ' left. Make a fresh set in Tiny when you can.', [], function () {
-          leave('/v1/auth/passkey/continue');
-        });
-      });
+      }).then(codeUsed('Your new passkey is made'));
+    });
+  }
+
+  function claimed(what) {
+    return function (result) {
+      token = '';
+      var hasCodes = result.codes && result.codes.length > 0;
+      var finish = function () {
+        $('codes').hidden = true;
+        $('old-codes').hidden = hasCodes;
+        $('done').hidden = false;
+        say('', false);
+      };
+      if (hasCodes) {
+        showCodes(what + ' Save these recovery codes somewhere safe, such as a password manager.', result.codes, finish);
+      } else {
+        $('form').hidden = true;
+        finish();
+        busy = false;
+      }
+    };
+  }
+
+  function claimPassword() {
+    var given = typed('claim', true);
+    if (!given) {
+      return;
+    }
+    run('Saving your password…', function () {
+      return post('/v1/auth/password/claim', {
+        token: token,
+        username: given.username,
+        password: given.password
+      }).then(claimed('Your password is saved.'));
     });
   }
 
@@ -322,21 +496,7 @@
             credential: made(credential)
           });
         });
-      }).then(function (result) {
-        token = '';
-        var finish = function () {
-          $('codes').hidden = true;
-          $('done').hidden = false;
-          say('', false);
-        };
-        if (result.codes && result.codes.length > 0) {
-          showCodes('Your passkey is ready. Save these recovery codes somewhere safe, such as a password manager.', result.codes, finish);
-        } else {
-          $('form').hidden = true;
-          finish();
-          busy = false;
-        }
-      });
+      }).then(claimed('Your passkey is ready.'));
     });
   }
 
@@ -376,6 +536,12 @@
     }
   }
 
+  function swap(from, to) {
+    $(from).hidden = true;
+    $(to).hidden = false;
+    say('', false);
+  }
+
   function bindEnter(id, handler) {
     var element = $(id);
     if (element) {
@@ -392,22 +558,35 @@
     bind('upgrade-skip', finishUpgrade);
   }
 
-  if (!window.PublicKeyCredential || !navigator.credentials) {
-    say('This browser cannot use passkeys. Try another browser or device.', true);
-    buttons(true);
-    var skipBtn = $('upgrade-skip');
-    if (skipBtn) {
-      skipBtn.disabled = false;
-    }
-    return;
+  // Only the passkey buttons go: a password or a skip still works.
+  if (!canPasskey && root.querySelector('[data-passkey]')) {
+    buttons(false);
+    say(root.querySelector('form')
+      ? 'This browser cannot use passkeys. Use a username and password, or try another browser.'
+      : 'This browser cannot use passkeys. Try another browser or device.', true);
   }
 
   if (mode === 'signin') {
     bind('login', signIn);
     bind('signup', signUp);
     bind('recover', recover);
-    bindEnter('name', signUp);
-    bindEnter('code', recover);
+    bind('recovery-passkey', recoverPasskey);
+    bindForm('password-login', passwordSignIn);
+    bindForm('password-signup', passwordSignUp);
+    bindForm('recovery', recoverPassword);
+    // Enter makes the account the way there is only one of, and otherwise waits for a choice.
+    if (!$('password-signup')) {
+      bindEnter('name', canPasskey ? signUp : function () {});
+    } else if (!$('signup')) {
+      bindEnter('name', passwordSignUp);
+    }
+    bindEnter('code', $('recover').disabled ? function () {} : recover);
+    bind('have', function () {
+      swap('new', 'known');
+    });
+    bind('havent', function () {
+      swap('known', 'new');
+    });
   } else if (mode === 'upgrade') {
     bind('upgrade', upgrade);
   } else if (mode === 'claim') {
@@ -417,12 +596,16 @@
     if (window.history && history.replaceState) {
       history.replaceState(null, '', location.pathname);
     }
-    bind('claim', claim);
+    bind('claim-passkey', claim);
+    bindForm('claim', claimPassword);
     if (!token) {
       $('who').textContent = problems.invalid_link;
     } else {
       post('/v1/auth/passkey/claim/peek', { token: token }).then(function (who) {
-        $('who').textContent = 'This makes a passkey for ' + who.name + '.';
+        $('who').textContent = $('claim')
+          ? 'Choose how ' + who.name + ' signs in from now on.'
+          : 'This makes a passkey for ' + who.name + '.';
+        known('claim', who.username);
         $('server-name').textContent = who.server;
         var mark = $('server-icon');
         if (who.icon) {
@@ -435,9 +618,9 @@
         } else {
           mark.textContent = (who.server.match(/[A-Za-z0-9]/) || ['T'])[0].toUpperCase();
         }
-        $('claim').hidden = false;
-      }).catch(function () {
-        $('who').textContent = problems.invalid_link;
+        $('ways').hidden = false;
+      }).catch(function (error) {
+        $('who').textContent = problems[error && error.error] || problems.invalid_link;
       });
     }
   }

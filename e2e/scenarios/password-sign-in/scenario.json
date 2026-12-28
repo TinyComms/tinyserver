@@ -1,0 +1,10 @@
+{
+  "id": "password-sign-in",
+  "title": "Members can join, sign in and recover with a username and password where the owner allows it",
+  "platforms": ["windows", "macos", "linux", "android", "ios"],
+  "needs": ["server", "isolated-postgres"],
+  "release": false,
+  "driver": "run.sh",
+  "proof_scope": "API integration against a real Postgres: joining, signing in, claim links, recovery codes, the owner's choice and its guards, and the served pages",
+  "native_client_proof": "released clients open the server's own sign-in page in the browser and draw the choices the server sends, so they need no change to sign in with a password"
+}

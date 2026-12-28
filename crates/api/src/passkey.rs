@@ -1,4 +1,6 @@
-//! Built-in passkey sign-in (WebAuthn), for a community that has no identity provider of its own.
+//! Built-in passkey sign-in (WebAuthn), for a community that has no identity provider of its own,
+//! and the pages of the built-in sign-in, which also offer a password (`password.rs`) where the
+//! owner allows one.
 //!
 //! A passkey is one more source of `(issuer, subject)`, beside OpenID Connect. Invites, bans,
 //! roles, sessions and account deletion are the machinery `auth.rs` already runs; this module
@@ -160,14 +162,14 @@ struct Options {
 }
 
 #[derive(Serialize)]
-struct Redirect {
+pub(crate) struct Redirect {
     redirect: String,
 }
 
 #[derive(Serialize)]
-struct Recorded {
-    codes: Vec<String>,
-    cont: String,
+pub(crate) struct Recorded {
+    pub codes: Vec<String>,
+    pub cont: String,
 }
 
 #[derive(Deserialize)]
@@ -231,9 +233,15 @@ struct ContinueBody {
 }
 
 /// Why a call was refused, as the page reads it.
-struct Failure {
+pub(crate) struct Failure {
     status: StatusCode,
     error: &'static str,
+}
+
+impl Failure {
+    pub(crate) fn new(status: StatusCode, error: &'static str) -> Self {
+        Self { status, error }
+    }
 }
 
 #[derive(Serialize)]
@@ -247,23 +255,36 @@ impl IntoResponse for Failure {
     }
 }
 
-fn bad(error: &'static str) -> Failure {
+pub(crate) fn bad(error: &'static str) -> Failure {
     Failure {
         status: StatusCode::BAD_REQUEST,
         error,
     }
 }
 
-/// The ceremonies are off when the owner chose providers only. Checked before anything is written.
+/// Signing in or up with a passkey is off when the owner chose another way. Checked before
+/// anything is written.
 async fn passkeys_allowed(pool: &PgPool, sign_in: &SignIn) -> Result<(), Failure> {
     let chosen = effective(pool, sign_in).await.map_err(|_| unavailable())?;
-    if chosen == db::SignInMethods::Provider {
-        return Err(bad("passkeys_off"));
+    if chosen.takes_passkey() {
+        Ok(())
+    } else {
+        Err(bad("passkeys_off"))
     }
-    Ok(())
 }
 
-fn unavailable() -> Failure {
+/// A recovery code or a claim link makes a passkey under every choice but passwords only: one
+/// made while providers are the way in is ready for a switch.
+async fn passkeys_makeable(pool: &PgPool, sign_in: &SignIn) -> Result<(), Failure> {
+    let chosen = effective(pool, sign_in).await.map_err(|_| unavailable())?;
+    if chosen == db::SignInMethods::Password {
+        Err(bad("passkeys_off"))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn unavailable() -> Failure {
     Failure {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         error: "unavailable",
@@ -271,7 +292,7 @@ fn unavailable() -> Failure {
 }
 
 /// A database failure, as the page reads it. The cause is logged, never the data.
-fn failed(error: PasskeyError) -> Failure {
+pub(crate) fn failed(error: PasskeyError) -> Failure {
     match error {
         PasskeyError::NotFound => bad("expired"),
         PasskeyError::Taken => bad("credential_taken"),
@@ -289,21 +310,21 @@ fn failed(error: PasskeyError) -> Failure {
     }
 }
 
-fn logged(error: impl std::fmt::Display, what: &'static str) -> Failure {
+pub(crate) fn logged(error: impl std::fmt::Display, what: &'static str) -> Failure {
     tracing::warn!(%error, "{what}");
     unavailable()
 }
 
 /// 1 to `max` characters from the URL-safe base64 alphabet: what this server makes for a
 /// sign-in state, a ceremony id and a claim token.
-fn shaped(text: &str, max: usize) -> bool {
+pub(crate) fn shaped(text: &str, max: usize) -> bool {
     (1..=max).contains(&text.len())
         && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn display_name(text: &str) -> Option<String> {
+pub(crate) fn display_name(text: &str) -> Option<String> {
     let name: String = text.trim().chars().filter(|c| !c.is_control()).collect();
     let name = name.trim().to_string();
     (1..=80).contains(&name.chars().count()).then_some(name)
@@ -320,7 +341,7 @@ fn label(text: Option<&str>) -> String {
 
 /// A random account id. Passkeys carry it as the user handle, so a sign-in can start with no
 /// username: the browser offers the passkeys it has for this site and names the account.
-fn new_subject() -> Uuid {
+pub(crate) fn new_subject() -> Uuid {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).expect("the OS random number generator failed");
     Uuid::from_bytes(bytes)
@@ -355,7 +376,7 @@ fn request_options(options: &impl Serialize) -> Value {
 
 // Ceremony helpers.
 
-async fn pending(pool: &PgPool, state: &str) -> Result<PendingPeek, Failure> {
+pub(crate) async fn pending(pool: &PgPool, state: &str) -> Result<PendingPeek, Failure> {
     if !shaped(state, 256) {
         return Err(bad("expired"));
     }
@@ -442,11 +463,13 @@ fn exclusions(ids: Vec<Vec<u8>>) -> Option<Vec<CredentialID>> {
 /// Ends a sign-in: spends the pending state and sends tinyclient its one-time code, or the
 /// reason it was refused, as the OIDC callback does. A suspended community signs a member in
 /// and makes none: the invite is left out, so someone who is not a member is turned away.
-async fn hand_back(
+/// `with` is what they proved it with, for the log.
+pub(crate) async fn hand_back(
     pool: &PgPool,
     operator: &Operator,
     state: &str,
     subject: &str,
+    with: &'static str,
 ) -> Result<Json<Redirect>, Failure> {
     let pending = db::take_pending(pool, state)
         .await
@@ -497,7 +520,7 @@ async fn hand_back(
         user_id = %signed_in.user_id,
         role = %signed_in.role,
         joined = signed_in.joined,
-        "signed in with a passkey"
+        "signed in with {with}"
     );
     to_client(Outcome::Code(code))
 }
@@ -606,7 +629,7 @@ async fn login_finish(
     )
     .await
     .map_err(failed)?;
-    hand_back(&pool, &operator, &body.state, &found.subject).await
+    hand_back(&pool, &operator, &body.state, &found.subject, "a passkey").await
 }
 
 // Sign-up with an invite.
@@ -704,7 +727,8 @@ async fn signup_finish(
     Ok(Json(Recorded { codes, cont }))
 }
 
-/// The step after a passkey is made and its recovery codes are shown: tinyclient gets its code.
+/// The step after a passkey is made, or a password set, and the recovery codes are shown:
+/// tinyclient gets its code.
 async fn continue_sign_in(
     State(pool): State<PgPool>,
     Extension(operator): Extension<Operator>,
@@ -713,7 +737,14 @@ async fn continue_sign_in(
     let Json(body) = body.map_err(|_| bad("invalid"))?;
     let ceremony = spend(&pool, "continue", &body.cont, Some(&body.state)).await?;
     let subject = ceremony.subject.ok_or_else(|| bad("expired"))?;
-    hand_back(&pool, &operator, &body.state, &subject).await
+    hand_back(
+        &pool,
+        &operator,
+        &body.state,
+        &subject,
+        "what they just set up",
+    )
+    .await
 }
 
 // A recovery code, when every passkey is lost.
@@ -724,6 +755,7 @@ async fn recover_begin(
     body: Result<Json<RecoverBegin>, JsonRejection>,
 ) -> Result<Json<Options>, Failure> {
     let passkeys = sign_in.passkeys();
+    passkeys_makeable(&pool, &sign_in).await?;
     let Json(body) = body.map_err(|_| bad("invalid"))?;
     pending(&pool, &body.state).await?;
     let hash = db::recovery_hash(&body.code).ok_or_else(|| bad("invalid_code"))?;
@@ -771,9 +803,9 @@ async fn recover_begin(
 }
 
 #[derive(Serialize)]
-struct Recovered {
-    codes_left: i32,
-    cont: String,
+pub(crate) struct Recovered {
+    pub codes_left: i32,
+    pub cont: String,
 }
 
 async fn recover_finish(
@@ -782,6 +814,7 @@ async fn recover_finish(
     body: Result<Json<RecoverFinish>, JsonRejection>,
 ) -> Result<Json<Recovered>, Failure> {
     let passkeys = sign_in.passkeys();
+    passkeys_makeable(&pool, &sign_in).await?;
     let Json(body) = body.map_err(|_| bad("invalid"))?;
     let ceremony = spend(&pool, "recover", &body.cid, Some(&body.state)).await?;
     let hash = db::recovery_hash(&body.code).ok_or_else(|| bad("invalid_code"))?;
@@ -828,6 +861,8 @@ async fn recover_finish(
 #[derive(Serialize)]
 struct Who {
     name: String,
+    /// What they sign in with, when they have a password.
+    username: Option<String>,
     /// The server's own name and icon, so the page can say which community this is for.
     server: String,
     icon: Option<String>,
@@ -841,10 +876,11 @@ async fn claim_peek(
     if !shaped(&body.token, 128) {
         return Err(bad("invalid_link"));
     }
-    let (_, name) = db::peek_claim(&pool, &body.token)
+    let (user, name) = db::peek_claim(&pool, &body.token)
         .await
         .map_err(failed)?
         .ok_or_else(|| bad("invalid_link"))?;
+    let username = db::username_of(&pool, &user).await.map_err(failed)?;
     let face = db::server_face(&pool)
         .await
         .map_err(|error| failed(error.into()))?;
@@ -853,6 +889,7 @@ async fn claim_peek(
     });
     Ok(Json(Who {
         name,
+        username,
         server: face.name,
         icon,
     }))
@@ -864,6 +901,7 @@ async fn claim_begin(
     body: Result<Json<TokenBody>, JsonRejection>,
 ) -> Result<Json<Options>, Failure> {
     let passkeys = sign_in.passkeys();
+    passkeys_makeable(&pool, &sign_in).await?;
     let Json(body) = body.map_err(|_| bad("invalid_link"))?;
     if !shaped(&body.token, 128) {
         return Err(bad("invalid_link"));
@@ -910,9 +948,9 @@ async fn claim_begin(
 }
 
 #[derive(Serialize)]
-struct Claimed {
-    /// Recovery codes, when this was the member's first passkey. Shown once.
-    codes: Option<Vec<String>>,
+pub(crate) struct Claimed {
+    /// Recovery codes, when the member had none. Shown once.
+    pub codes: Option<Vec<String>>,
 }
 
 async fn claim_finish(
@@ -921,6 +959,7 @@ async fn claim_finish(
     body: Result<Json<ClaimFinish>, JsonRejection>,
 ) -> Result<Json<Claimed>, Failure> {
     let passkeys = sign_in.passkeys();
+    passkeys_makeable(&pool, &sign_in).await?;
     let Json(body) = body.map_err(|_| bad("invalid"))?;
     let ceremony = spend(&pool, "claim", &body.cid, None).await?;
     if !shaped(&body.token, 128) || !ceremony.has_secret(&db::claim_hash(&body.token)) {
@@ -1005,7 +1044,7 @@ pub(crate) async fn start_upgrade(
         "<div id=\"form\" class=\"stack\">\n\
          <p id=\"who\">This server is moving to built-in passkeys. Create one now for \
          <strong>{name}</strong> so you can sign in without {provider}.</p>\n\
-         <button class=\"button\" id=\"upgrade\" type=\"button\">{KEY_ICON}Make my passkey\
+         <button class=\"button\" id=\"upgrade\" type=\"button\" data-passkey>{KEY_ICON}Make my passkey\
          </button>\n\
          <p class=\"note\">Your passkey stays on your device. This server keeps only its public \
          half. Your account, roles and messages stay as they are.</p>\n\
@@ -1219,6 +1258,11 @@ async fn recent(pool: &PgPool, headers: &HeaderMap) -> Result<(), Refusal> {
     }
 }
 
+fn unread(error: PasskeyError) -> Refusal {
+    tracing::warn!(%error, "sign-in credentials not read");
+    Refusal::Api(ApiError::Unavailable)
+}
+
 #[derive(Serialize)]
 struct PasskeyView {
     id: String,
@@ -1235,12 +1279,17 @@ struct PasskeyView {
 struct Mine {
     passkeys: Vec<PasskeyView>,
     recovery_codes_left: i32,
+    /// What the person signs in with when they have a password. No one else is shown it.
+    username: Option<String>,
 }
 
 async fn list_mine(State(pool): State<PgPool>, headers: HeaderMap) -> Result<Json<Mine>, Refusal> {
     let caller = person(&pool, &headers).await?;
     let rows = db::list_mine(&pool, &caller).await.map_err(lift)?;
     let recovery_codes_left = db::codes_left(&pool, &caller).await.map_err(lift)?;
+    let username = db::username_of(&pool, &caller.user_id)
+        .await
+        .map_err(unread)?;
     Ok(Json(Mine {
         passkeys: rows
             .into_iter()
@@ -1254,6 +1303,7 @@ async fn list_mine(State(pool): State<PgPool>, headers: HeaderMap) -> Result<Jso
             })
             .collect(),
         recovery_codes_left,
+        username,
     }))
 }
 
@@ -1313,24 +1363,25 @@ struct Link {
     url: String,
 }
 
-/// A link for adding a passkey on another device: the claim page, for this account, good for an
-/// hour. Adding a second passkey requires a recent sign-in; a member with no passkey yet
-/// (migrating from an OIDC provider) can create their first passkey straight from an active
-/// session.
+/// A link for adding a passkey on another device, or setting a password: the claim page, for this
+/// account, good for an hour. Someone who has a passkey or a password needs a recent sign-in, so
+/// a session left open cannot be used to take the account; a member with neither (migrating from
+/// an OIDC provider) can set up their first straight from an active session.
 async fn link_mine(
     State(pool): State<PgPool>,
     Extension(sign_in): Extension<SignIn>,
     headers: HeaderMap,
 ) -> Result<Json<Link>, Refusal> {
     let caller = person(&pool, &headers).await?;
-    let has_passkey = !db::credential_ids_of(&pool, &caller.user_id)
+    let has_credential = !db::credential_ids_of(&pool, &caller.user_id)
         .await
-        .map_err(|error| {
-            tracing::warn!(%error, "passkey credentials not read");
-            Refusal::Api(ApiError::Unavailable)
-        })?
-        .is_empty();
-    if has_passkey {
+        .map_err(unread)?
+        .is_empty()
+        || db::username_of(&pool, &caller.user_id)
+            .await
+            .map_err(unread)?
+            .is_some();
+    if has_credential {
         recent(&pool, &headers).await?;
     }
     let token = db::random_id();
@@ -1381,11 +1432,11 @@ static PAGE_STYLE: LazyLock<String> = LazyLock::new(|| {
          background:rgba(47,111,235,.15);color:var(--link);font-size:.78rem;font-weight:600;\
          letter-spacing:.01em}}\
          label{{display:block;font-weight:600;font-size:.9rem;color:var(--text);margin:0 0 .4rem}}\
-         input[type=text]{{width:100%;padding:.72rem .85rem;border-radius:10px;\
+         input:not([type=checkbox]){{width:100%;padding:.72rem .85rem;border-radius:10px;\
          border:1px solid var(--border);font:inherit;background:var(--surface);color:var(--text);\
          transition:border-color .12s ease,box-shadow .12s ease}}\
-         input[type=text]::placeholder{{color:var(--faint)}}\
-         input[type=text]:focus{{outline:none;border-color:var(--accent-hi);\
+         input::placeholder{{color:var(--faint)}}\
+         input:not([type=checkbox]):focus{{outline:none;border-color:var(--accent-hi);\
          box-shadow:0 0 0 3px rgba(47,111,235,.22)}}\
          .button[disabled]{{opacity:.48;cursor:not-allowed;filter:none;transform:none}}\
          .btn-icon{{width:1.05rem;height:1.05rem;flex:none}}\
@@ -1399,6 +1450,10 @@ static PAGE_STYLE: LazyLock<String> = LazyLock::new(|| {
          .more summary{{cursor:pointer;width:max-content;color:var(--faint);font-weight:500;\
          user-select:none}}\
          .more summary:hover{{color:var(--text)}}\
+         .show{{display:flex;align-items:center;gap:.5rem;margin:0;font-weight:500;\
+         color:var(--soft);cursor:pointer}}\
+         .show input{{accent-color:var(--accent);width:1rem;height:1rem;margin:0}}\
+         .stack input+.note{{margin-top:.4rem}}\
          .more .stack{{margin-top:.9rem}}\
          pre{{margin:0;font:13px/1.85 ui-monospace,'SF Mono',SFMono-Regular,Menlo,Consolas,monospace;\
          background:var(--surface);color:var(--text);padding:.9rem 1.1rem;border-radius:10px;\
@@ -1499,7 +1554,7 @@ fn render(
          type=\"image/svg+xml\">\n<title>{title}</title>\n<style>{style}</style>\n</head>\n<body>\n\
          {TOP_BAR}\n<main data-mode=\"{mode}\" data-state=\"{state}\">\n{brand}\n{body}\n\
          <p id=\"status\" class=\"note\" role=\"status\" aria-live=\"polite\"></p>\n\
-         <noscript><p class=\"alert\">Passkeys need JavaScript. Turn it on for this page.</p>\
+         <noscript><p class=\"alert\">This page needs JavaScript. Turn it on to go on.</p>\
          </noscript>\n<footer class=\"by\">{TINY_MARK_SVG}<span>TinyServer</span></footer>\n\
          </main>\n<script>{script}</script>\n</body>\n</html>\n",
         style = *PAGE_STYLE,
@@ -1521,7 +1576,7 @@ fn render(
         .into_response()
 }
 
-/// The text shown after a passkey is made: its recovery codes, and the way on.
+/// The text shown after a passkey is made or a password set: the recovery codes, and the way on.
 const CODES: &str = "<section id=\"codes\" class=\"stack\" hidden>\n\
     <p id=\"codes-intro\"></p>\n\
     <pre id=\"codelist\"></pre>\n\
@@ -1532,8 +1587,9 @@ const CODES: &str = "<section id=\"codes\" class=\"stack\" hidden>\n\
     <div id=\"codes-ack\" class=\"stack\">\n\
     <label class=\"ack\"><input type=\"checkbox\" id=\"saved\"><span>I saved these recovery codes \
     somewhere safe</span></label>\n\
-    <p class=\"note\">Each code works once, and it is the only way back in if you lose your \
-    passkeys. Nobody can reset your account for you.</p>\n\
+    <p class=\"note\">Each code works once. If you can't sign in, a code lets you set up a new \
+    way in. With no codes left, only the server's owner can help, by sending you a reset link.\
+    </p>\n\
     </div>\n\
     <button class=\"button\" id=\"go\" type=\"button\" disabled>Continue to Tiny</button>\n\
     </section>";
@@ -1561,56 +1617,54 @@ async fn signin_page(
     // Someone who started a sign-in from Tiny may see which server it is. Anyone else is shown
     // nothing: the check above is what stands between this page and a stranger.
     let face = db::server_face(&pool).await.ok();
+    let Ok(chosen) = effective(&pool, &sign_in).await else {
+        return server_trouble();
+    };
     let invited = leg.invite_hash.is_some();
     let provider = sign_in
         .provider(Some(&leg.provider))
+        .filter(|_| chosen.takes_provider())
         .map(|provider| (provider.name().to_string(), provider));
     let other = provider
         .map(|(name, provider)| {
             let url = provider.authorize_url(&state, &leg.nonce, &leg.verifier);
             format!(
-                "<div class=\"divider\">or</div>\n\
-                 <a class=\"button quiet\" href=\"{url}\">Sign in with {name} instead</a>\n",
+                "{OR}<a class=\"button quiet\" href=\"{url}\">Sign in with {name} instead</a>\n",
                 url = escape(&url),
                 name = escape(&name),
             )
         })
         .unwrap_or_default();
-    // An invited person is here to make an account, so that comes first. Anyone else is here to
-    // sign in.
-    let lead = if invited {
-        format!(
-            "<div class=\"stack\" id=\"new\">\n\
-             <div><label for=\"name\">Your name</label>\n\
-             <input type=\"text\" id=\"name\" maxlength=\"80\" autocomplete=\"nickname\" \
-             placeholder=\"What people will call you\"></div>\n\
-             <button class=\"button\" id=\"signup\" type=\"button\">{KEY_ICON}Create my account\
-             </button>\n\
-             <p class=\"note\">Your passkey stays on your device. This server keeps only its \
-             public half: no email, no phone number.</p>\n\
-             <button class=\"button quiet\" id=\"login\" type=\"button\">I already have a passkey\
-             </button>\n\
-             </div>"
+    let lead = if chosen.takes_password() {
+        lead_with_password(invited, chosen.takes_passkey())
+    } else {
+        lead_with_passkey(invited)
+    };
+    // Where a password may be set, the code is checked first and the page then asks which.
+    let (summary, reset, needs) = if chosen.takes_password() {
+        (
+            "Can't sign in?",
+            format!(
+                "<section id=\"reset\" class=\"stack\" hidden>\n<p id=\"reset-who\"></p>\n{}\n\
+                 </section>\n",
+                ways_to_set("recovery", "Save my password", chosen.takes_passkey())
+            ),
+            "",
         )
     } else {
-        format!(
-            "<div class=\"stack\">\n\
-             <button class=\"button\" id=\"login\" type=\"button\">{KEY_ICON}Sign in with a \
-             passkey</button>\n\
-             <p class=\"note\">Use the passkey on this device, or a security key.</p>\n\
-             </div>"
-        )
+        ("Lost your passkeys?", String::new(), " data-passkey")
     };
     let body = format!(
         "<div id=\"form\">\n{lead}\n{other}\
-         <details class=\"more\">\n<summary>Lost your passkeys?</summary>\n\
+         <details class=\"more\">\n<summary>{summary}</summary>\n\
          <div class=\"stack\">\n\
          <div><label for=\"code\">A recovery code</label>\n\
          <input type=\"text\" id=\"code\" autocomplete=\"off\" autocapitalize=\"characters\" \
          spellcheck=\"false\" placeholder=\"XXXXX-XXXXX-XXXXX-XXXXX-XXXXX\"></div>\n\
-         <button class=\"button quiet\" id=\"recover\" type=\"button\">Use a recovery code\
+         <button class=\"button quiet\" id=\"recover\" type=\"button\"{needs}>Use a recovery code\
          </button>\n\
-         </div>\n</details>\n</div>\n{CODES}"
+         <p class=\"note\">No codes left? Ask the server's owner for a reset link.</p>\n\
+         </div>\n</details>\n</div>\n{reset}{CODES}"
     );
     let kind = if invited { "You're invited" } else { "Sign in" };
     render(
@@ -1620,6 +1674,129 @@ async fn signin_page(
         face.as_ref(),
         kind,
         &body,
+    )
+}
+
+const OR: &str = "<div class=\"divider\">or</div>\n";
+
+/// The name an invited person gives before they make an account.
+const YOUR_NAME: &str = "<div><label for=\"name\">Your name</label>\n\
+    <input type=\"text\" id=\"name\" maxlength=\"80\" autocomplete=\"nickname\" \
+    placeholder=\"What people will call you\"></div>\n";
+
+/// A username and password to type. The form submits to the page's script; the policy lets it go
+/// nowhere else. `make` is for a password being chosen, which a browser may then suggest.
+fn password_form(id: &str, button: &str, quiet: bool, make: bool) -> String {
+    let (kind, username_hint, password_hint) = if make {
+        (
+            "new-password",
+            "<p class=\"note\">You sign in with it. Other members don't see it.</p>\n",
+            "<p class=\"note\">At least 12 characters. A few unrelated words work well.</p>\n",
+        )
+    } else {
+        ("current-password", "", "")
+    };
+    format!(
+        "<form id=\"{id}\" class=\"stack\" method=\"post\" novalidate>\n\
+         <div><label for=\"{id}-username\">Username</label>\n\
+         <input type=\"text\" id=\"{id}-username\" name=\"username\" maxlength=\"32\" \
+         autocomplete=\"username\" autocapitalize=\"none\" autocorrect=\"off\" \
+         spellcheck=\"false\">\n{username_hint}</div>\n\
+         <div><label for=\"{id}-password\">Password</label>\n\
+         <input type=\"password\" id=\"{id}-password\" name=\"password\" maxlength=\"128\" \
+         autocomplete=\"{kind}\">\n{password_hint}</div>\n\
+         <label class=\"show\"><input type=\"checkbox\" id=\"{id}-show\">Show password</label>\n\
+         <button class=\"button{quiet}\" type=\"submit\">{button}</button>\n\
+         </form>",
+        quiet = if quiet { " quiet" } else { "" },
+    )
+}
+
+/// The ways to set up signing in, on an account someone has proved is theirs.
+fn ways_to_set(id: &str, button: &str, passkey: bool) -> String {
+    let passkey_way = if passkey {
+        format!(
+            "<button class=\"button\" id=\"{id}-passkey\" type=\"button\" data-passkey>{KEY_ICON}\
+             Make a passkey</button>\n\
+             <p class=\"note\">Your passkey stays on your device. This server keeps only its public \
+             half.</p>\n{OR}"
+        )
+    } else {
+        String::new()
+    };
+    format!("{passkey_way}{}", password_form(id, button, passkey, true))
+}
+
+/// The top of the sign-in page where passkeys are the only built-in way. An invited person is
+/// here to make an account, so that comes first. Anyone else is here to sign in.
+fn lead_with_passkey(invited: bool) -> String {
+    if invited {
+        format!(
+            "<div class=\"stack\" id=\"new\">\n{YOUR_NAME}\
+             <button class=\"button\" id=\"signup\" type=\"button\" data-passkey>{KEY_ICON}Create \
+             my account</button>\n\
+             <p class=\"note\">Your passkey stays on your device. This server keeps only its \
+             public half: no email, no phone number.</p>\n\
+             <button class=\"button quiet\" id=\"login\" type=\"button\" data-passkey>I already \
+             have a passkey</button>\n\
+             </div>"
+        )
+    } else {
+        format!(
+            "<div class=\"stack\">\n\
+             <button class=\"button\" id=\"login\" type=\"button\" data-passkey>{KEY_ICON}Sign in \
+             with a passkey</button>\n\
+             <p class=\"note\">Use the passkey on this device, or a security key.</p>\n\
+             </div>"
+        )
+    }
+}
+
+/// The top of the sign-in page where a password may be used. An invited person sees how to make
+/// an account, and may turn to signing in with the one they have.
+fn lead_with_password(invited: bool, passkey: bool) -> String {
+    let way_in = if passkey {
+        format!(
+            "<button class=\"button\" id=\"login\" type=\"button\" data-passkey>{KEY_ICON}Sign in \
+             with a passkey</button>\n{OR}"
+        )
+    } else {
+        String::new()
+    };
+    let known = format!(
+        "{way_in}{}",
+        password_form("password-login", "Sign in", passkey, false)
+    );
+    if !invited {
+        return format!("<div class=\"stack\">\n{known}\n</div>");
+    }
+    let new_way = if passkey {
+        format!(
+            "<button class=\"button\" id=\"signup\" type=\"button\" data-passkey>{KEY_ICON}Create \
+             my account with a passkey</button>\n\
+             <p class=\"note\">Your passkey stays on your device. This server keeps only its \
+             public half: no email, no phone number.</p>\n{OR}"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "<div class=\"stack\" id=\"new\">\n{YOUR_NAME}{new_way}{}\n\
+         <button class=\"button quiet\" id=\"have\" type=\"button\">I already have an account\
+         </button>\n</div>\n\
+         <div class=\"stack\" id=\"known\" hidden>\n{known}\n\
+         <button class=\"button quiet\" id=\"havent\" type=\"button\">I'm new here</button>\n\
+         </div>",
+        password_form(
+            "password-signup",
+            if passkey {
+                "Create my account with a password"
+            } else {
+                "Create my account"
+            },
+            passkey,
+            true
+        )
     )
 }
 
@@ -1670,31 +1847,44 @@ async fn home_page(Extension(sign_in): Extension<SignIn>) -> Response {
     render("Tiny server", "home", "", None, "Tiny server", &body)
 }
 
-async fn claim_page(Extension(sign_in): Extension<SignIn>) -> Response {
+async fn claim_page(State(pool): State<PgPool>, Extension(sign_in): Extension<SignIn>) -> Response {
+    let Ok(chosen) = effective(&pool, &sign_in).await else {
+        return server_trouble();
+    };
     let way_in = way_in(sign_in.public_url());
+    let (title, ways, note) = if chosen.takes_password() {
+        (
+            "Set up your sign-in",
+            ways_to_set("claim", "Save my password", chosen.takes_passkey()),
+            "Your account, roles and messages stay as they are.",
+        )
+    } else {
+        (
+            "Set up your passkey",
+            format!(
+                "<button class=\"button\" id=\"claim-passkey\" type=\"button\" data-passkey>\
+                 {KEY_ICON}Make my passkey</button>"
+            ),
+            "Your passkey stays on your device. This server keeps only its public half. Your \
+             account, roles and messages stay as they are.",
+        )
+    };
     let body = format!(
         "<div id=\"form\" class=\"stack\">\n\
          <p id=\"who\">Checking your link…</p>\n\
-         <button class=\"button\" id=\"claim\" type=\"button\" hidden>{KEY_ICON}Make my passkey\
-         </button>\n\
-         <p class=\"note\">Your passkey stays on your device. This server keeps only its public \
-         half. Your account, roles and messages stay as they are.</p>\n\
+         <div id=\"ways\" class=\"stack\" hidden>\n{ways}\n</div>\n\
+         <p class=\"note\">{note}</p>\n\
          </div>\n{CODES}\n\
          <section id=\"done\" class=\"stack\" hidden>\n\
-         <p class=\"done-card\">All set. Open Tiny and sign in with your passkey.</p>\n\
+         <p class=\"done-card\">All set. Open Tiny and sign in.</p>\n\
+         <p class=\"note\" id=\"old-codes\" hidden>The recovery codes you already had still work. \
+         If you no longer have them, make a new set in Tiny.</p>\n\
          {way_in}\n\
          </section>"
     );
     // The server's name is filled in by the script once the link is checked: until then this
     // page does not know whether the link is real.
-    render(
-        "Set up your passkey",
-        "claim",
-        "",
-        None,
-        "Set up your passkey",
-        &body,
-    )
+    render(title, "claim", "", None, title, &body)
 }
 
 #[cfg(test)]

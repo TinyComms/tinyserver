@@ -417,6 +417,32 @@ async fn rolling_back_0062_leaves_the_schema_after_0061() {
     .await;
 }
 
+#[tokio::test]
+async fn rolling_back_0066_leaves_the_schema_after_0065_and_a_choice_the_old_image_knows() {
+    with_scratch_database(|scratch| async move {
+        migrated_to(&scratch.db, 65).await;
+        let found = schema(&scratch.db).await;
+        let table = "relation public.password_credentials";
+        assert!(!found.contains_key(table));
+        migrated_to(&scratch.db, 66).await;
+        assert_seen(&schema(&scratch.db).await, table);
+        sqlx::query("UPDATE server_settings SET sign_in_methods = 'passkey_or_password'")
+            .execute(&scratch.db)
+            .await
+            .expect("choose passwords");
+        rolled_back(&scratch.db, 66).await;
+        assert_same_schema(&found, &scratch.db, 66).await;
+        assert_record_removed(&scratch.db, 66).await;
+        let chosen: String = sqlx::query_scalar("SELECT sign_in_methods FROM server_settings")
+            .fetch_one(&scratch.db)
+            .await
+            .expect("the choice");
+        assert_eq!(chosen, "passkey");
+        migrated_to(&scratch.db, 65).await;
+    })
+    .await;
+}
+
 #[test]
 fn every_down_script_is_one_transaction_and_removes_its_own_record() {
     let scripts = rollback_scripts();

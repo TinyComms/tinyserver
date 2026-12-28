@@ -84,7 +84,7 @@ async fn a_server_that_has_not_been_set_up_says_so_and_offers_what_it_would_do()
             json!({
                 "provider_profile": "full",
                 "activity_visibility": "everyone",
-                "sign_in_methods": "provider",
+                "sign_in_methods": "passkey",
             })
         );
         // Passkeys are always on; no provider is configured in this app.
@@ -100,7 +100,7 @@ async fn a_server_that_has_not_been_set_up_says_so_and_offers_what_it_would_do()
         assert_eq!(presets[0]["available"], true);
         assert_eq!(presets[1]["available"], true);
         assert!(presets[1]["unavailable"].is_null());
-        assert_eq!(presets[0]["choices"]["sign_in_methods"], "provider");
+        assert_eq!(presets[0]["choices"]["sign_in_methods"], "passkey");
         assert_eq!(presets[1]["choices"]["sign_in_methods"], "passkey");
 
         let choices = setup["choices"].as_array().expect("choices");
@@ -119,19 +119,20 @@ async fn a_server_that_has_not_been_set_up_says_so_and_offers_what_it_would_do()
             .iter()
             .map(|o| o["id"].as_str().expect("id"))
             .collect();
-        assert_eq!(options, ["provider", "any", "passkey"]);
+        // The ways through a provider are for a server that has one.
+        assert_eq!(options, ["passkey", "passkey_or_password", "password"]);
+        assert_eq!(methods["relevant"], true);
+        assert_eq!(methods["options"][0]["needs"], json!(["owner_has_passkey"]));
+        assert_eq!(methods["options"][1]["needs"], json!([]));
         assert_eq!(
-            methods["options"][0]["needs"],
-            json!(["owner_has_provider"])
+            methods["options"][2]["needs"],
+            json!(["owner_has_password"])
         );
-        assert!(
-            methods["options"][1]["needs"].is_null() || methods["options"][1]["needs"] == json!([])
-        );
-        assert_eq!(methods["options"][2]["needs"], json!(["owner_has_passkey"]));
         let members = setup["members"].as_array().expect("members");
         assert!(members.is_empty(), "the owner is not listed: {members:?}");
         assert_eq!(setup["counts"]["owner_has_provider"], true);
         assert_eq!(setup["counts"]["owner_has_passkey"], false);
+        assert_eq!(setup["counts"]["owner_has_password"], false);
         for choice in choices {
             assert!(choice["question"]
                 .as_str()
@@ -152,7 +153,7 @@ async fn a_server_that_has_not_been_set_up_says_so_and_offers_what_it_would_do()
             .iter()
             .any(|line| line
                 .as_str()
-                .is_some_and(|line| line.contains("no usernames"))));
+                .is_some_and(|line| line.contains("no public usernames"))));
 
         let (_, capabilities) = Call::new(Method::GET, "/v1/capabilities")
             .token(&token)
@@ -220,7 +221,7 @@ async fn keeping_what_you_have_finishes_setup_and_changes_nothing() {
         assert_eq!(applied["last_seen_cleared"], 0);
         assert_eq!(applied["settings"]["provider_profile"], "full");
         assert_eq!(applied["settings"]["activity_visibility"], "everyone");
-        assert_eq!(applied["settings"]["sign_in_methods"], "provider");
+        assert_eq!(applied["settings"]["sign_in_methods"], "passkey");
         assert!(applied["settings"]["setup_completed_at"].is_string());
 
         let (_, setup) = get_setup(&app, &owner_token).await;
@@ -235,6 +236,7 @@ async fn keeping_what_you_have_finishes_setup_and_changes_nothing() {
         assert_eq!(status, StatusCode::OK, "{server}");
         assert_eq!(server["provider_profile"], "full");
         assert_eq!(server["activity_visibility"], "everyone");
+        // Nothing was chosen, so what is stored stays.
         assert_eq!(server["sign_in_methods"], "provider");
         assert!(server["setup_completed_at"].is_string());
 
@@ -818,7 +820,7 @@ async fn the_owner_can_see_who_is_ready_and_hand_out_passkey_links() {
 async fn without_a_provider_the_provider_choice_needs_no_provider_sign_in() {
     run(|db| async move {
         // A passkey-only deployment: the owner has no provider identity, and none exists to
-        // have. The stored value is recorded, and the server still behaves as passkeys.
+        // have. What is stored is what the server does with it, which is passkeys.
         let app = app(&db).await;
         let owner = first_owner(&db).await;
         let token = session(&db, &owner.user_id).await;
@@ -829,7 +831,7 @@ async fn without_a_provider_the_provider_choice_needs_no_provider_sign_in() {
             .send(&app)
             .await;
         assert_eq!(status, StatusCode::OK, "{server}");
-        assert_eq!(server["sign_in_methods"], "provider", "{server}");
+        assert_eq!(server["sign_in_methods"], "passkey", "{server}");
         let (status, body) = Call::new(Method::POST, "/v1/auth/start")
             .json(json!({
                 "redirect_uri": common::passkey::REDIRECT,

@@ -1,4 +1,4 @@
-//! The first owner. tinyserver keeps no passwords, so bootstrap makes a single-use owner invite
+//! The first owner. There is no first password to hand out, so bootstrap makes a single-use owner invite
 //! and the first person to sign in with it becomes the owner.
 
 use sqlx::PgPool;

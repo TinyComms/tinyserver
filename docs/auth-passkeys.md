@@ -1,8 +1,8 @@
-# Passkey sign-in
+# Built-in sign-in: passkeys, and passwords if the owner allows them
 
-tinyserver can sign people in with passkeys by itself, so a community does not need a separate identity provider. This document says what that is, what it stores, what it cannot do, how to turn it on, and how to move a community that signs in through Pocket ID without losing anyone's account.
+tinyserver can sign people in by itself, with a passkey or with a username and password, so a community does not need a separate identity provider. This document says what that is, what it stores, what it cannot do, how to turn it on, and how to move a community that signs in through Pocket ID without losing anyone's account.
 
-Status: implemented and tested against a real Postgres with a software authenticator (section 10 lists exactly what is and is not covered). **The sign-in pages have not been run in a real browser by the people who wrote them.** Do that on your own domain before you move anyone (section 8, step 3).
+Status: implemented and tested against a real Postgres with a software authenticator (section 10 lists exactly what is and is not covered). The sign-in pages have been run by hand in a desktop browser with a virtual authenticator. Try them on your own domain, with the devices your members use, before you move anyone (section 8, step 3).
 
 ## 1. What it is
 
@@ -12,9 +12,19 @@ tinyserver treats a passkey as one more source of a person's identity, next to O
 
 The library that does the WebAuthn work is `webauthn-rs` (0.6.2, pinned, RustCrypto underneath, no OpenSSL). tinyserver does not implement WebAuthn or any cryptography.
 
+### Passwords
+
+A password is a second kind of credential on the same built-in identity, so an account may have passkeys, a password, or both, and everything else about it is the same. It is off until the owner allows it; an update never turns it on. Allow it for members whose devices or browsers cannot use passkeys: a password can be phished and reused, and a passkey cannot.
+
+- **Username.** 3 to 32 letters, digits, dots, dashes and underscores. Case does not count. It is for signing in only: no other member is shown it, and no list the API returns has it, other than the person's own `GET /v1/me/passkeys`. The page behind a claim link shows it, so an owner who makes one and opens it can see it.
+- **Password.** 12 to 128 characters, not containing the username. There are no other rules.
+- **What is kept.** An Argon2id hash (19 MiB, 2 passes, a random salt). At most two are computed at once, so sign-ins cannot take the memory that calls need.
+- **Guessing.** Eight tries a minute per address, and ten wrong tries in 15 minutes per username from anywhere. Then that username's password is refused for a while, and its passkeys and recovery codes still work. A username nobody has gets the same answer, takes as long and is limited the same.
+- **Changing it.** With a link the person makes for themself in Tiny, a recovery code, or a claim link from the owner. A new password ends every session the account had, and any link or sign-in still open for it. A first one ends none.
+
 ## 2. How people sign in
 
-Passkeys are always on. The server always serves the passkey page, the claim pages and the ceremonies, whatever else is configured; there is no environment variable for it. (`TINYSERVER_AUTH` is gone. A server started with it still set logs one warning and ignores it.) The one fact about the deployment is whether an identity provider is configured (`TINYSERVER_OIDC_ISSUER` or `TINYSERVER_OIDC_PROVIDERS`).
+Built-in sign-in is always on. The server always serves the sign-in page, the claim pages and the passkey ceremonies, whatever else is configured; there is no environment variable for it. (`TINYSERVER_AUTH` is gone. A server started with it still set logs one warning and ignores it.) The one fact about the deployment is whether an identity provider is configured (`TINYSERVER_OIDC_ISSUER` or `TINYSERVER_OIDC_PROVIDERS`).
 
 What the community *accepts* is the owner's choice, made in the client at Server Settings › Privacy (the API is in [`server-setup.md`](server-setup.md)). It takes effect at once, with no restart and no shell:
 
@@ -23,12 +33,16 @@ What the community *accepts* is the owner's choice, made in the client at Server
 | *Through Pocket ID only* (`provider`, the default) | the provider's authorize URL | provider accounts |
 | *Passkeys, or through Pocket ID* (`any`) | the passkey page, with "Sign in with Pocket ID instead" | both |
 | *Passkeys only* (`passkey`) | the passkey page, no provider link | passkeys |
+| *Passkeys, or username and password* (`passkey_or_password`) | the same page, with both | passkeys and passwords |
+| *Username and password only* (`password`) | the same page, with the password form only | passwords |
 
-A client that names the provider (`"provider": "default"`) goes straight to it under the first two rows, as before; under *Passkeys only* the name is ignored and the passkey page opens (only under *Through Pocket ID only* is `"provider": "passkey"` refused, with a 400). A deployment with no provider configured is always passkeys: the stored value is irrelevant there until a provider is configured, the effect is always the last row, and the owner's guards about provider sign-ins do not fire. Once a provider is configured the stored value applies at once, and it starts at *Through Pocket ID only*, which locks out every member whose only sign-in is a passkey. So choose *Passkeys, or through Pocket ID* (or *Passkeys only*) before adding a provider; a server that starts with a provider, that stored choice and members without a provider sign-in logs a warning saying so, and changes nothing.
+The first two are offered only where a provider is configured.
+
+A client that names the provider (`"provider": "default"`) goes straight to it under the first two rows, as before; under the last three the name is ignored and the built-in page opens (only under *Through Pocket ID only* is `"provider": "passkey"` refused, with a 400). Without a provider the first two mean *Passkeys only*, and that is what the owner is shown. The stored choice is left alone, so it applies again if the provider comes back. A server that starts with a provider, *Through Pocket ID only* stored and members without a provider sign-in logs a warning saying so, and changes nothing.
 
 **Upgrading from `TINYSERVER_AUTH`.** The variable is no longer read, and the database cannot see what it said: migration 0033 stores *Through Pocket ID only* for every server that has a provider configured. A server that ran `TINYSERVER_AUTH=both` (or `passkey` with the OIDC variables still set) therefore starts with passkey sign-in off for members whose only sign-in is a passkey, and logs a warning at start saying so. Choose *Passkeys, or through Pocket ID* (or *Passkeys only*) in Server Settings › Privacy straight after the upgrade. Open sessions and claim links keep working meanwhile. A server that ran `oidc`, or left it unset, changes nothing.
 
-tinyclient needs no change to sign in. It never picks a provider: it calls `/v1/auth/start`, opens the `authorize_url` it gets in the system browser, and listens on `127.0.0.1` for the one-time code, which the passkey page sends exactly as the OIDC callback does. (`GET /v1/auth/config` lists `passkey` as a provider unless the choice is *Through Pocket ID only*, names the default button `Passkey` unless it is, and still says `"methods": ["oidc"]`, so an older client does not meet a value it does not know.)
+tinyclient needs no change to sign in. It never picks a provider: it calls `/v1/auth/start`, opens the `authorize_url` it gets in the system browser, and listens on `127.0.0.1` for the one-time code, which the passkey page sends exactly as the OIDC callback does. (`GET /v1/auth/config` lists `passkey` as a provider unless the choice is *Through Pocket ID only*, names the default button for the built-in ways the owner chose unless it is, and still says `"methods": ["oidc"]`, so an older client does not meet a value it does not know.)
 
 Other settings:
 
@@ -43,7 +57,7 @@ Other settings:
 
 For each passkey: its credential id, the public key and counter (inside the library's own serialisation), whether the platform may sync it, a label the person gave it (default "Passkey"), when it was made and when it was last used.
 
-For each account: the display name typed at sign-up, a random subject, and the account's recovery codes as hashes.
+For each account: the display name typed at sign-up, a random subject, and the account's recovery codes as hashes. For an account with a password: the username, the hash, and when it was made and last changed.
 
 Not stored by this module, in any table or log: an IP address, a user agent, an email, a phone number, an attestation statement, or a device model. A test reads the passkey tables' column names and fails if one names any of those. (A member who signed up through Pocket ID may have an email on their account from before; `auth export-members` shows it so the operator can deliver a claim link. Passkey sign-up never asks for one.)
 
@@ -61,7 +75,7 @@ All pages are served by tinyserver itself, with one fixed inline script that loa
 
 **Sign up.** Needs an invite, exactly as OIDC does. The person types the name others will see, makes a passkey, and is shown 10 recovery codes before they continue. The account, the invite, the passkey and the codes are written together or not at all, so a failed attempt spends nothing.
 
-**Lost passkeys.** A recovery code (25 characters, 125 bits, any case, dashes optional) lets a person make a new passkey and sign in. The code is used up at that moment. Two tries at one code let one in.
+**Lost passkeys, or a forgotten password.** A recovery code (25 characters, 125 bits, any case, dashes optional) lets a person make a new passkey, or set a new password where the server takes them (the page shows them their username), and sign in. The code is used up at that moment. Two tries at one code let one in.
 
 **More than one device.** Each device or synced passkey store is one more passkey on the same account. A signed-in person (who signed in within the last 10 minutes) asks for a link with `POST /v1/me/passkeys/link`; opening it on the other device makes a passkey there. The link is good for an hour and works once. **tinyclient has no screen for this yet**; until it does, the owner issues a claim link (section 8) for a second device the same way.
 
@@ -71,7 +85,7 @@ All pages are served by tinyserver itself, with one fixed inline script that loa
 
 ## 5. When everything is lost
 
-An account has passkeys and recovery codes. If a person loses every passkey and every recovery code, **the account cannot be signed in to again**. The server holds nothing that proves who they are: no email, no phone, no identity document, and that is the point. An owner can invite them again as a new account. Their old messages stay attached to the old account.
+If a person loses every way of signing in and every recovery code, **they cannot get back in alone**. The server holds nothing that proves who they are: no email, no phone, no identity document, and that is the point. The owner can give them a claim link (section 8, step 5), which sets a new passkey or password on the same account. The owner has to be sure who is asking, since whoever holds the link gets the account.
 
 The sign-up screen says this in plain words next to the codes. Tell your members before they depend on it.
 
@@ -95,7 +109,7 @@ Pocket ID's passkeys are made for Pocket ID's own host (for example `auth.exampl
 
 ## 7. What an operator can and cannot do
 
-An operator with database access can mint sessions for any account, read who is a member, and delete or ban anyone. Passkeys do not defend against the operator of the server; nothing that signs people in to a server can. What they do give is that no one else, including whoever hosts the database, learns a secret that lets them sign in as a member, and that a leaked database does not hand over passwords.
+An operator with database access can mint sessions for any account, read who is a member, and delete or ban anyone. Passkeys do not defend against the operator of the server; nothing that signs people in to a server can. What they do give is that no one else, including whoever hosts the database, learns a secret that lets them sign in as a member, and that a leaked database does not hand over a way in. A leaked database does hold the hashes of any passwords. Argon2id makes guessing them slow, not impossible, so a weak password that someone also uses elsewhere is at risk.
 
 TinyCloud, the managed host, is in the same position as any operator. See `docs/privacy/threat-model.md`.
 
@@ -167,7 +181,7 @@ The owner drives the move from the client. A shell is needed for the backup, the
 
 6. **Watch the counts.** The same page shows, for the members other than you (banned ones left out), how many have a passkey and how many do not, and who. `docker compose run --rm --no-deps --entrypoint tinyserver tinyserver-init auth status` gives the same counts from a shell, except that it counts you too, so its numbers can be one higher than the client's. Re-issue links as needed (step 5).
 
-7. **Choose *Passkeys only*.** Server Settings › Privacy. It is refused unless you have a passkey yourself (step 3). If some members have not claimed one yet, the page says how many and offers "Switch anyway": they stay members, keep any session they have until it ends, and cannot sign in again until you give them a link. Take a fresh backup first (step 1). The privacy preset makes this choice together with the others.
+7. **Choose *Passkeys only*, or *Passkeys, or username and password*.** Server Settings › Privacy. It is refused unless you have a passkey yourself (step 3). If some members have not claimed one yet, the page says how many and offers "Switch anyway": they stay members, keep any session they have until it ends, and cannot sign in again until you give them a link. Take a fresh backup first (step 1). The privacy preset makes this choice together with the others.
 
 8. **Check.** Sign in with a passkey. Make an invite and sign up a test account with it. Check the counts, or `auth status`.
 
@@ -184,7 +198,7 @@ The owner drives the move from the client. A shell is needed for the backup, the
    docker compose -f compose.yml -f compose.passkey.yml up -d
    ```
 
-   With no provider configured the server is passkeys only whatever was stored, so do step 7 first. Keep `AUTH_PUBLIC_URL` in `.env`: compose reads it before the override applies, and it is unused here. Pocket ID's volume is left in place. After you are sure you will not go back, remove the auth hostname from the tunnel in Cloudflare.
+   With no provider configured the server takes only the built-in ways the owner chose, and passkeys only if the choice was one that uses a provider, so do step 7 first. Keep `AUTH_PUBLIC_URL` in `.env`: compose reads it before the override applies, and it is unused here. Pocket ID's volume is left in place. After you are sure you will not go back, remove the auth hostname from the tunnel in Cloudflare.
 
    Members who have not claimed a passkey cannot sign in once their session ends and Pocket ID is gone. Make each a link (step 5). Since there is no provider to confirm who is asking, give a link only to someone you know is that member.
 
@@ -202,10 +216,10 @@ The owner drives the move from the client. A shell is needed for the backup, the
 
 ## 9. Operating notes
 
-- **Rate limits.** The sign-in routes allow 30 posts a minute per address; recovery codes and claim links allow 8. The address is the connection's, or the header your proxy sets (Cloudflare's by default, `TINYSERVER_CLIENT_IP_HEADER` otherwise) only from a trusted proxy (`docs/privacy/network.md`), kept as a keyed hash in memory for a minute.
+- **Rate limits.** The passkey routes allow 30 posts a minute per address; recovery codes and claim links allow 8, and password sign-in and sign-up allow 8 of their own. Wrong passwords are also counted per username (section 1), in memory, for 15 minutes. The address is the connection's, or the header your proxy sets (Cloudflare's by default, `TINYSERVER_CLIENT_IP_HEADER` otherwise) only from a trusted proxy (`docs/privacy/network.md`), kept as a keyed hash in memory for a minute.
 - **Logs.** Never a token, challenge, credential id, recovery code, claim link, invite or name from tinyserver's own code. A test runs a sign-up, sign-in, recovery and claim with a trace-level subscriber and fails if any secret it generated appears. One thing it found: `webauthn-rs`'s core crate traces each whole registration, credential id included, at TRACE. tinyserver's log policy holds that crate at warn whatever the operator asks for (a unit test checks it), and its warnings and errors carry only fixed text, lengths and flag values. The info log has `user_id` for sign-in events, as it has for OIDC.
-- **Deletion.** `DELETE /v1/me` removes the account's passkeys, recovery codes, claim links and any ceremony in progress. A ban stays on the account.
-- **Audit.** Adding, removing and flagging a passkey, replacing codes, using a code, claiming, and the operator's claim links and retiring of identities are written to the audit log, with the account but no address.
+- **Deletion.** `DELETE /v1/me` removes the account's passkeys, password, recovery codes, claim links and any ceremony in progress. A ban stays on the account.
+- **Audit.** Adding, removing and flagging a passkey, setting and changing a password (`password.add`, `password.change`, never the username), replacing codes, using a code, claiming, and the operator's claim links and retiring of identities are written to the audit log, with the account but no address.
 
 ## 10. What is tested, and what is not
 
@@ -225,11 +239,12 @@ Tested (`crates/api/tests/passkey.rs`, `crates/db/src/passkey.rs`, `crates/api/s
 - the owner's setup where it meets sign-in (`crates/api/tests/setup.rs`, `passkey.rs`, and [`server-setup.md`](server-setup.md) section 7): every switch refused until the owner has the sign-in it moves to and the other members have it or the owner accepts the lockout; the owner left out of the member counts and the member list; a provider turned away without spending its invite; and, with no provider configured, the stored choice recorded without the provider guards firing while sign-in still opens the passkey page
 - `auth claim-links` in `crates/server/src/auth_cmd.rs`, as unit tests with a scripted stand-in that records each call for the minting: the links file is made before the first link, so an output file that exists or cannot be made leaves every link as it was; a failure partway leaves the links made before it in the file and says so; each member gets one row with their own link; an existing file is never overwritten and is mode 0600
 - logs: a trace-level capture of a sign-up, sign-in, recovery and claim finds none of the secrets they made; the server's log policy is checked to hold the WebAuthn crates at warn
+- passwords (`crates/api/tests/password.rs`): joining, signing in and out of case, one answer for a wrong password and a username nobody has, both limits and that a recovery code works past them, a refused sign-up spending no invite, two people after one username, claim links and recovery codes setting and replacing one, the sessions that ends, an old session refused a link, each of the five choices taking and showing only its own ways, bans and deletion, the owner's guards, and a trace-level log capture with no username or password in it
 - the existing sign-in suites (auth, http, limit, account, privacy, rules, server, signup_logs) and all unit tests still pass
 
 Not covered, and what that means:
 
-- **A real browser.** The script that runs in the page (`crates/api/src/passkey.js`) is unit-checked only for what it must not contain. The software authenticator stands in for the browser's WebAuthn calls and does not return a user handle, so the tests supply it. Test every browser you support on your own domain.
+- **A real browser, in CI.** The script that runs in the page (`crates/api/src/passkey.js`) is unit-checked only for what it must not contain. Every page was run by hand in one desktop browser with a virtual authenticator, under each built-in choice and with passkeys missing. Other browsers and real phones were not. Test every browser you support on your own domain.
 - **Hardware keys and platform quirks** (resident-key behaviour, Android credential managers). The server asks for a discoverable credential; whether a particular authenticator makes one is the authenticator's decision.
 - **The whole move on a copy of your real data.** The sequence is tested end to end on seeded data, not against yours. Rehearse it on a restored backup.
 - **The operator commands as the real binary.** No test runs `tinyserver auth` against a database. `auth status`, `export-members` beyond its file helpers, the argument checks of `claim-links` and what `retire-oidc-identities` prints are not covered; the database functions behind them are.
