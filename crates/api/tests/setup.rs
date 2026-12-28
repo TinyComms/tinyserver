@@ -701,7 +701,7 @@ async fn the_owner_can_see_who_is_ready_and_hand_out_passkey_links() {
         };
         let token_of = |reply: &Value| {
             let url = reply["links"][0]["url"].as_str().expect("url").to_string();
-            let prefix = "https://chat.tinyserver.test/v1/auth/passkey/claim#";
+            let prefix = "https://chat.tinyserver.test/claim#";
             assert!(url.starts_with(prefix), "{url}");
             url[prefix.len()..].to_string()
         };
@@ -846,7 +846,7 @@ async fn without_a_provider_the_provider_choice_needs_no_provider_sign_in() {
             body["authorize_url"]
                 .as_str()
                 .expect("url")
-                .contains("/v1/auth/passkey"),
+                .contains("/signin"),
             "{body}"
         );
     })

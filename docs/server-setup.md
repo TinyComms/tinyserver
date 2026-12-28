@@ -232,7 +232,7 @@ passkey for me"), though the owner is not in `members`.
 
 `days` is optional (1 to 90, default 14); at most 200 ids, and an id named twice gets one link.
 The reply is `{"links": [{"user_id": "...", "display_name": "Bo", "url": "..."}]}`, where `url` is
-`https://<server>/v1/auth/passkey/claim#<token>`.
+`https://<server>/claim#<token>`.
 The token is in the fragment and the server keeps only its hash, so the links are shown once and
 never listed. A new link for a member replaces the one before. An id that is not a current member
 (unknown, deleted or banned), a bad `days` or too many ids is `400 bad_request` for the whole

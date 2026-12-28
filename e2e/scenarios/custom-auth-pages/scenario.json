@@ -6,5 +6,5 @@
   "release": false,
   "driver": "run.sh",
   "proof_scope": "API integration against a real Postgres, checking the served auth HTML, favicon, and CSP",
-  "native_client_proof": "browser-served HTML pages rendered by tinyserver; existing clients open /v1/auth/passkey unchanged"
+  "native_client_proof": "browser-served HTML pages rendered by tinyserver; existing clients open the address the server gives them"
 }

@@ -149,7 +149,7 @@ async fn config_offers_the_passkey_and_start_opens_its_page() {
             json!([{"id": "passkey", "name": "Passkey"}])
         );
         let (state, path) = start(&app, None).await;
-        assert_eq!(path, "/v1/auth/passkey");
+        assert_eq!(path, "/signin");
         assert!(!state.is_empty());
     })
     .await;
@@ -224,12 +224,15 @@ async fn a_passkey_signs_in_again_with_no_username() {
                 .await;
             assert_eq!(status, StatusCode::OK);
         }
-        let used: Option<String> =
-            sqlx::query_scalar("SELECT last_used_at::text FROM passkey_credentials")
-                .fetch_one(&db.owner)
-                .await
-                .expect("used");
-        assert!(used.is_some());
+        // Both times as a client reads them, with an offset of `Z`.
+        let (_, mine) = Call::new(Method::GET, "/v1/me/passkeys")
+            .token(&token)
+            .send(&app)
+            .await;
+        for field in ["created_at", "last_used_at"] {
+            let time = mine["passkeys"][0][field].as_str().unwrap_or_default();
+            assert!(time.contains('T') && time.ends_with('Z'), "{field}: {mine}");
+        }
     })
     .await;
 }
@@ -388,7 +391,7 @@ async fn a_read_only_suspension_lets_a_member_sign_in_but_nobody_sign_up() {
         let invite = invite(&db, &owner).await;
         // The sign-in still starts and its page opens. Making the account is a write.
         let (state, path) = start(&app, Some(&invite)).await;
-        assert_eq!(path, "/v1/auth/passkey");
+        assert_eq!(path, "/signin");
         let (status, body) = Call::new(Method::POST, "/v1/auth/passkey/signup/begin")
             .json(json!({"state": state, "display_name": "Bea"}))
             .send(&app)
@@ -1030,7 +1033,7 @@ async fn a_claim_link_puts_a_passkey_on_an_existing_account_and_changes_nothing_
             .expect("claims");
         assert_eq!(stored, vec![sha(&token)]);
 
-        let (status, headers, html) = page(&app, "/v1/auth/passkey/claim").await;
+        let (status, headers, html) = page(&app, "/claim").await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("data-mode=\"claim\""));
         assert!(!html.contains(&token));
@@ -1461,7 +1464,7 @@ async fn a_second_device_is_added_with_a_link_the_person_makes_themself() {
             .await;
         assert_eq!(status, StatusCode::OK, "{link}");
         let url = Url::parse(link["url"].as_str().expect("url")).expect("url");
-        assert_eq!(url.path(), "/v1/auth/passkey/claim");
+        assert_eq!(url.path(), "/claim");
         // The token is after the #, so it is never in a request.
         let token = url.fragment().expect("fragment").to_string();
         assert!(url.query().is_none());
@@ -1640,7 +1643,7 @@ async fn the_pages_say_what_may_run_and_carry_no_secret() {
         let app = passkey_app(&db);
         let invite = invite(&db, &owner).await;
         let (state, _) = start(&app, Some(&invite)).await;
-        let (status, headers, html) = page(&app, &format!("/v1/auth/passkey?state={state}")).await;
+        let (status, headers, html) = page(&app, &format!("/signin?state={state}")).await;
         assert_eq!(status, StatusCode::OK);
         let policy = headers
             .get(header::CONTENT_SECURITY_POLICY)
@@ -1676,16 +1679,12 @@ async fn the_pages_say_what_may_run_and_carry_no_secret() {
 
         // Without an invite there is no sign-up form.
         let (state, _) = start(&app, None).await;
-        let (_, _, html) = page(&app, &format!("/v1/auth/passkey?state={state}")).await;
+        let (_, _, html) = page(&app, &format!("/signin?state={state}")).await;
         assert!(!html.contains("Create my account"));
         assert!(html.contains("Lost your passkeys?"));
 
         // A state that is made up, expired or badly shaped shows the expired page.
-        for bad in [
-            "/v1/auth/passkey",
-            "/v1/auth/passkey?state=nope",
-            "/v1/auth/passkey?state=a%20b",
-        ] {
+        for bad in ["/signin", "/signin?state=nope", "/signin?state=a%20b"] {
             let (status, _, html) = page(&app, bad).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
             assert!(html.contains("expired"));
@@ -1715,7 +1714,7 @@ async fn the_passkey_routes_are_always_there_and_provider_only_sends_start_to_th
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
             assert_eq!(body["error"], "invalid_link", "{path}");
         }
-        let (status, _, _) = page(&app, "/v1/auth/passkey?state=x").await;
+        let (status, _, _) = page(&app, "/signin?state=x").await;
         assert!(
             status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND,
             "{status}"
@@ -1767,8 +1766,8 @@ async fn any_opens_the_passkey_page_and_still_offers_the_provider() {
 
         // The default is the passkey page, and it offers the provider as the other way in.
         let (state, path) = start(&app, None).await;
-        assert_eq!(path, "/v1/auth/passkey");
-        let (status, _, html) = page(&app, &format!("/v1/auth/passkey?state={state}")).await;
+        assert_eq!(path, "/signin");
+        let (status, _, html) = page(&app, &format!("/signin?state={state}")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("instead"), "{html}");
         assert!(
@@ -1888,7 +1887,7 @@ async fn config_and_start_follow_the_stored_choice_beside_a_provider() {
         assert!(body["authorize_url"]
             .as_str()
             .expect("url")
-            .contains("/v1/auth/passkey"));
+            .contains("/signin"));
         assert_eq!(newest_pending_provider(&db).await, "default");
         // A real provider id goes straight to the issuer.
         let (status, body) = start_naming(&app, Some("default")).await;
@@ -1902,7 +1901,7 @@ async fn config_and_start_follow_the_stored_choice_beside_a_provider() {
         assert!(body["authorize_url"]
             .as_str()
             .expect("url")
-            .contains("/v1/auth/passkey"));
+            .contains("/signin"));
         let (status, body) = start_naming(&app, Some("nope")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
@@ -1915,7 +1914,7 @@ async fn config_and_start_follow_the_stored_choice_beside_a_provider() {
         let (status, body) = start_naming(&app, Some("default")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let url = body["authorize_url"].as_str().expect("url");
-        assert!(url.contains("/v1/auth/passkey"), "{url}");
+        assert!(url.contains("/signin"), "{url}");
         assert_eq!(newest_pending_provider(&db).await, "passkey");
     })
     .await;
@@ -1929,7 +1928,7 @@ async fn with_no_provider_any_name_in_start_opens_the_passkey_page() {
             let (status, body) = start_naming(&app, named).await;
             assert_eq!(status, StatusCode::OK, "{named:?}: {body}");
             let url = body["authorize_url"].as_str().expect("url");
-            assert!(url.contains("/v1/auth/passkey"), "{url}");
+            assert!(url.contains("/signin"), "{url}");
         }
     })
     .await;
@@ -2441,7 +2440,7 @@ async fn passkeys_only_turns_a_provider_away_and_the_page_stops_offering_it() {
         let (status, body) = begin(invite_token).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let url = Url::parse(body["authorize_url"].as_str().expect("url")).expect("url");
-        assert_eq!(url.path(), "/v1/auth/passkey");
+        assert_eq!(url.path(), "/signin");
         let (status, _, html) = page(
             &app,
             &format!("{}?{}", url.path(), url.query().unwrap_or("")),
@@ -2510,19 +2509,19 @@ async fn the_pages_name_the_server_only_to_someone_holding_a_live_sign_in_or_cla
 
         // Someone who started a sign-in is shown which server it is, escaped, and its icon.
         let (state, _) = start(&app, None).await;
-        let (status, _, html) = page(&app, &format!("/v1/auth/passkey?state={state}")).await;
+        let (status, _, html) = page(&app, &format!("/signin?state={state}")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("Night &lt;Shift&gt;"), "{html}");
         assert!(!html.contains("Night <Shift>"));
         assert!(html.contains("src=\"data:image/png;base64,"), "{html}");
 
         // Someone who only knows the address is shown nothing about it.
-        for bad in ["/v1/auth/passkey", "/v1/auth/passkey?state=nope"] {
+        for bad in ["/signin", "/signin?state=nope"] {
             let (_, _, html) = page(&app, bad).await;
             assert!(!html.contains("Night"), "{bad}: {html}");
         }
         // The claim page, before its link is checked, names no one.
-        let (status, _, html) = page(&app, "/v1/auth/passkey/claim").await;
+        let (status, _, html) = page(&app, "/claim").await;
         assert_eq!(status, StatusCode::OK);
         assert!(
             !html.contains("Night") && !html.contains("data:image"),
@@ -2576,7 +2575,7 @@ async fn custom_auth_pages_serve_tinyserver_branding_and_recovery_actions() {
         // The sign-in page links the favicon, uses the `ts` mark, supports light/dark themes,
         // and includes recovery code Copy and Download controls while keeping strict CSP.
         let (state, _) = start(&app, None).await;
-        let (status, headers, html) = page(&app, &format!("/v1/auth/passkey?state={state}")).await;
+        let (status, headers, html) = page(&app, &format!("/signin?state={state}")).await;
         assert_eq!(status, StatusCode::OK);
         let policy = headers[header::CONTENT_SECURITY_POLICY]
             .to_str()
@@ -2596,7 +2595,7 @@ async fn custom_auth_pages_serve_tinyserver_branding_and_recovery_actions() {
         assert!(html.contains("prefers-color-scheme:light"), "{html}");
 
         // The claim page shares the branding and never embeds server data URIs before peek.
-        let (status, _, claim_html) = page(&app, "/v1/auth/passkey/claim").await;
+        let (status, _, claim_html) = page(&app, "/claim").await;
         assert_eq!(status, StatusCode::OK);
         assert!(
             claim_html.contains("<link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">")
@@ -2769,9 +2768,7 @@ async fn provider_sign_in_auto_upgrades_to_passkey_and_first_link_needs_no_reaut
             .send(&app)
             .await;
         assert_eq!(status, StatusCode::OK, "first passkey link allowed: {link}");
-        assert!(link["url"]
-            .as_str()
-            .is_some_and(|u| u.contains("/v1/auth/passkey/claim#")));
+        assert!(link["url"].as_str().is_some_and(|u| u.contains("/claim#")));
     })
     .await;
 }

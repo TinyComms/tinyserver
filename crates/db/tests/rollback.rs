@@ -443,6 +443,23 @@ async fn rolling_back_0066_leaves_the_schema_after_0065_and_a_choice_the_old_ima
     .await;
 }
 
+#[tokio::test]
+async fn rolling_back_0067_leaves_the_schema_after_0066() {
+    with_scratch_database(|scratch| async move {
+        migrated_to(&scratch.db, 66).await;
+        let found = schema(&scratch.db).await;
+        let rules = "function public.app_password_rules()";
+        assert!(!found.contains_key(rules));
+        migrated_to(&scratch.db, 67).await;
+        assert_seen(&schema(&scratch.db).await, rules);
+        rolled_back(&scratch.db, 67).await;
+        assert_same_schema(&found, &scratch.db, 67).await;
+        assert_record_removed(&scratch.db, 67).await;
+        migrated_to(&scratch.db, 66).await;
+    })
+    .await;
+}
+
 #[test]
 fn every_down_script_is_one_transaction_and_removes_its_own_record() {
     let scripts = rollback_scripts();

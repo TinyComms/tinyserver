@@ -64,7 +64,7 @@ async fn count(db: &TestDb, sql: &str) -> i64 {
 
 async fn try_sign_in(app: &Router, username: &str, password: &str) -> (StatusCode, Value) {
     let (state, path) = start(app, None).await;
-    assert_eq!(path, "/v1/auth/passkey");
+    assert_eq!(path, "/signin");
     post(
         app,
         "/v1/auth/password/login",
@@ -611,9 +611,9 @@ async fn each_choice_takes_only_its_own_ways_and_shows_only_them() {
                 );
             }
 
-            let signin = page(&app, &format!("/v1/auth/passkey?state={state}")).await;
-            let joining = page(&app, &format!("/v1/auth/passkey?state={new}")).await;
-            let claiming = page(&app, "/v1/auth/passkey/claim").await;
+            let signin = page(&app, &format!("/signin?state={state}")).await;
+            let joining = page(&app, &format!("/signin?state={new}")).await;
+            let claiming = page(&app, "/claim").await;
             for (html, id, shown) in [
                 (&signin, "login", passkey),
                 (&joining, "signup", passkey),
@@ -631,6 +631,123 @@ async fn each_choice_takes_only_its_own_ways_and_shows_only_them() {
                 );
             }
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_owner_sets_how_long_and_complex_a_new_password_is() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let app = app(&db, "passkey_or_password").await;
+        let ada = join_with_password(&app, &db, &owner, "ada-rules").await;
+        let owner_token = session(&db, &owner.user_id).await;
+        let setup = |method: Method, token: String, body: Value| {
+            let app = app.clone();
+            async move {
+                Call::new(method, "/v1/setup")
+                    .token(&token)
+                    .json(body)
+                    .send(&app)
+                    .await
+            }
+        };
+        let rules = |min_length: i32| {
+            json!({"password_rules": {
+                "min_length": min_length, "mixed_case": true, "number": true, "symbol": true}})
+        };
+
+        // As every server starts.
+        let (_, body) = setup(Method::GET, owner_token.clone(), json!({})).await;
+        assert_eq!(
+            body["password_rules"],
+            json!({"min_length": 12, "mixed_case": false, "number": false, "symbol": false})
+        );
+        assert!(page(&app, "/claim")
+            .await
+            .contains("Use at least 12 characters."));
+
+        // Only an owner, and only a length that can be asked for.
+        let (status, _) = setup(Method::PUT, ada.token.clone(), rules(16)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        for bad in [
+            rules(7),
+            rules(65),
+            json!({"password_rules": {"min_length": 16}}),
+        ] {
+            let (status, _) = setup(Method::PUT, owner_token.clone(), bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        let (status, body) = setup(Method::PUT, owner_token.clone(), rules(16)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["settings"]["password_rules"]["min_length"], 16);
+        // It is not the owner's answer to setup, and it is in the audit log.
+        assert_eq!(body["settings"]["setup_completed_at"], Value::Null);
+        let audited = "SELECT count(*) FROM audit_log WHERE action = 'setup.password_rules'
+                       AND detail->>'min_length' = '16'";
+        assert_eq!(count(&db, audited).await, 1);
+
+        // The password from before still signs in.
+        sign_in(&app, "ada-rules", PASSWORD).await;
+
+        // Whoever picks one now is told the rules, and held to them.
+        let invite = invite(&db, &owner).await;
+        let (state, _) = start(&app, Some(&invite)).await;
+        let html = page(&app, &format!("/signin?state={state}")).await;
+        let needs = "at least 16 characters, with upper and lower case letters, a number and a \
+                     symbol";
+        assert!(html.contains(&format!("Use {needs}.")), "{html}");
+        assert!(html.contains("data-min=\"16\""), "{html}");
+        for (password, error) in [
+            ("Kettle 7 short", Some("password_length")),
+            ("seven copper kettles", Some("password_complexity")),
+            ("Seven copper kettles", Some("password_complexity")),
+            ("SevenCopperKettles7", Some("password_complexity")),
+            ("Seven copper kettles 7", None),
+        ] {
+            let (status, body) = post(
+                &app,
+                "/v1/auth/password/signup",
+                json!({"state": state, "display_name": "Bea", "username": "bea-rules",
+                       "password": password}),
+            )
+            .await;
+            match error {
+                Some(error) => assert_eq!(body["error"], error, "{password}"),
+                None => assert_eq!(status, StatusCode::OK, "{body}"),
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn links_sent_before_the_pages_moved_still_open() {
+    run(|db| async move {
+        let owner = first_owner(&db).await;
+        let app = app(&db, "passkey_or_password").await;
+        let (state, path) = start(&app, None).await;
+        assert_eq!(path, "/signin");
+        for (old, new) in [
+            ("/v1/auth/passkey/claim".to_string(), "/claim".to_string()),
+            (
+                format!("/v1/auth/passkey?state={state}"),
+                format!("/signin?state={state}"),
+            ),
+        ] {
+            assert_eq!(page(&app, &old).await, page(&app, &new).await, "{old}");
+        }
+        let token = session(&db, &owner.user_id).await;
+        let (status, body) = Call::new(Method::POST, "/v1/setup/claim-links")
+            .token(&token)
+            .json(json!({"user_ids": [owner.user_id]}))
+            .send(&app)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let url = body["links"][0]["url"].as_str().expect("url");
+        note(url.split('#').nth(1).expect("token"));
+        assert!(url.starts_with(&format!("{ORIGIN}/claim#")), "{url}");
     })
     .await;
 }

@@ -520,7 +520,7 @@ mod tests {
             concat!(
                 "user_id\tname\temail\tlink\n",
                 "ada\tName ada\tada@example.org",
-                "\thttps://chat.example.org/v1/auth/passkey/claim#token-for-ada\n",
+                "\thttps://chat.example.org/claim#token-for-ada\n",
             ),
         );
         assert_eq!(links_made(&mints), ["ada", "grace"]);
@@ -544,9 +544,9 @@ mod tests {
             concat!(
                 "user_id\tname\temail\tlink\n",
                 "ada\tName ada\tada@example.org",
-                "\thttps://chat.example.org/v1/auth/passkey/claim#token-for-ada\n",
+                "\thttps://chat.example.org/claim#token-for-ada\n",
                 "grace\tName grace\tgrace@example.org",
-                "\thttps://chat.example.org/v1/auth/passkey/claim#token-for-grace\n",
+                "\thttps://chat.example.org/claim#token-for-grace\n",
             ),
         );
         assert_eq!(links_made(&mints), ["ada", "grace"]);

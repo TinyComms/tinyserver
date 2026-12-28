@@ -228,7 +228,7 @@ pub async fn sign_up(
     // Always names the passkey page: the same on a passkey-only deployment, and the only way
     // onto it when a provider is configured too.
     let (state, path) = start_as(app, Some(invite), Some("passkey")).await;
-    assert_eq!(path, "/v1/auth/passkey");
+    assert_eq!(path, "/signin");
     let (status, begun) = Call::new(Method::POST, "/v1/auth/passkey/signup/begin")
         .json(json!({"state": state, "display_name": name}))
         .send(app)

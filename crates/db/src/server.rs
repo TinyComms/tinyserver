@@ -9,6 +9,7 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use crate::bootstrap::normalize_name;
 use crate::community::{audit, from_sql, require, room_event, rooms_in, scope, uuid, Room, STAMP};
 use crate::outbox::emit;
+use crate::password::PasswordRules;
 use crate::perm;
 use crate::setup::{ActivityVisibility, ProviderProfile, SignInMethods};
 use crate::{Caller, CommunityError};
@@ -63,6 +64,8 @@ pub struct ServerSettings {
     /// Whether a signed-in device may hand a new device a session (`POST /v1/auth/device-handoff`).
     /// Owners change it through setup. Default true.
     pub device_handoff: bool,
+    /// What a new password must be. Owners change it through setup.
+    pub password_rules: PasswordRules,
 }
 
 /// `None` leaves a field as it is. The room ids take `Some(None)` to clear.
@@ -140,7 +143,8 @@ fn settings_select() -> String {
                 to_char(setup_completed_at AT TIME ZONE 'UTC', '{STAMP}'),
                 to_char(created_at AT TIME ZONE 'UTC', '{STAMP}'), e2ee_text,
                 e2ee_group_devices_max, e2ee_commit_batch_secs, e2ee_audience_groups,
-                device_handoff
+                device_handoff, password_min_length, password_mixed_case, password_number,
+                password_symbol
          FROM server_settings"
     )
 }
@@ -721,6 +725,12 @@ fn settings_from(row: &PgRow) -> Result<ServerSettings, CommunityError> {
         e2ee_commit_batch_secs: row.try_get(17).map_err(from_sql)?,
         e2ee_audience_groups: row.try_get(18).map_err(from_sql)?,
         device_handoff: row.try_get(19).map_err(from_sql)?,
+        password_rules: PasswordRules {
+            min_length: row.try_get(20).map_err(from_sql)?,
+            mixed_case: row.try_get(21).map_err(from_sql)?,
+            number: row.try_get(22).map_err(from_sql)?,
+            symbol: row.try_get(23).map_err(from_sql)?,
+        },
     })
 }
 

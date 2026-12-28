@@ -20,6 +20,7 @@ use thiserror::Error;
 use crate::community::{audit, from_sql, scope, STAMP};
 use crate::error::DbError;
 use crate::outbox::emit;
+use crate::password::PasswordRules;
 use crate::server::{settings_in, ServerSettings};
 use crate::session::{new_token, token_digest};
 use crate::{Caller, CommunityError};
@@ -269,15 +270,19 @@ pub struct SetupChange {
     pub allow_lockout: bool,
     /// Turn device handoff on or off. Turning it off ends every grant in flight.
     pub device_handoff: Option<bool>,
+    /// What a new password must be. Passwords already set keep working.
+    pub password_rules: Option<PasswordRules>,
 }
 
 impl SetupChange {
-    /// True when the change does nothing but set the device handoff switch. Such a change does
-    /// not mark setup done, and is audited only as `setup.device_handoff`.
-    pub fn only_device_handoff(&self) -> bool {
-        self.device_handoff.is_some()
+    /// True when the change does nothing but set the device handoff switch or the password rules.
+    /// Such a change does not mark setup done, and is audited only as `setup.device_handoff` or
+    /// `setup.password_rules`.
+    pub fn only_switches(&self) -> bool {
+        (self.device_handoff.is_some() || self.password_rules.is_some())
             && Self {
                 device_handoff: None,
+                password_rules: None,
                 ..*self
             } == Self::default()
     }
@@ -496,8 +501,9 @@ pub async fn sign_in_standing(pool: &PgPool) -> Result<SignInStanding, DbError> 
 
 /// Owners only. Applies the choices and marks setup done, in one transaction, audited as
 /// `setup.apply` with the choices and the counts, never a name or an address. Applying again
-/// later changes the choices the same way. The device handoff switch is audited on its own as
-/// `setup.device_handoff`; a change of that switch alone does not mark setup done.
+/// later changes the choices the same way. The device handoff switch and the password rules are
+/// audited on their own as `setup.device_handoff` and `setup.password_rules`; a change of only
+/// those does not mark setup done.
 pub async fn apply_setup(
     pool: &PgPool,
     caller: &Caller,
@@ -512,7 +518,17 @@ pub async fn apply_setup(
             .await
             .map_err(classify)?;
     }
-    if change.only_device_handoff() {
+    if let Some(rules) = change.password_rules {
+        sqlx::query("SELECT app_setup_password_rules($1, $2, $3, $4)")
+            .bind(rules.min_length)
+            .bind(rules.mixed_case)
+            .bind(rules.number)
+            .bind(rules.symbol)
+            .execute(&mut *tx)
+            .await
+            .map_err(classify)?;
+    }
+    if change.only_switches() {
         let settings = settings_in(&mut tx).await?;
         emit(&mut tx, "server.updated", json!({ "server": settings })).await?;
         tx.commit().await.map_err(from_sql)?;
@@ -625,22 +641,28 @@ mod tests {
         assert_eq!(change.sign_in_methods, Some(SignInMethods::Passkey));
         assert!(!change.erase_emails && !change.allow_lockout);
         assert_eq!(change.device_handoff, None);
-        assert!(!change.only_device_handoff());
+        assert_eq!(change.password_rules, None);
+        assert!(!change.only_switches());
     }
 
     #[test]
-    fn only_the_handoff_switch_is_a_change_of_its_own() {
-        assert!(!SetupChange::default().only_device_handoff());
+    fn the_handoff_switch_and_password_rules_are_changes_of_their_own() {
+        assert!(!SetupChange::default().only_switches());
         let switch = SetupChange {
             device_handoff: Some(false),
             ..SetupChange::default()
         };
-        assert!(switch.only_device_handoff());
+        assert!(switch.only_switches());
+        let rules = SetupChange {
+            password_rules: Some(PasswordRules::default()),
+            ..SetupChange::default()
+        };
+        assert!(rules.only_switches());
         let both = SetupChange {
             device_handoff: Some(true),
             erase_emails: true,
             ..SetupChange::default()
         };
-        assert!(!both.only_device_handoff());
+        assert!(!both.only_switches());
     }
 }

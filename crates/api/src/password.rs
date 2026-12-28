@@ -19,8 +19,8 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Extension, Json, Router};
 use db::{
-    NewPassword, PasskeyError, PasswordClaim, PasswordRecovery, PasswordSignup, PgPool,
-    RECOVERY_CODES,
+    NewPassword, PasskeyError, PasswordClaim, PasswordRecovery, PasswordRules, PasswordSignup,
+    PgPool, RECOVERY_CODES,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -34,7 +34,6 @@ use crate::passkey::{
     Claimed, Failure, Recorded, Recovered, Redirect,
 };
 
-const SHORTEST: usize = 12;
 const LONGEST: usize = 128;
 
 /// OWASP's Argon2id floor: 19 MiB, two passes, one lane.
@@ -109,10 +108,18 @@ fn username(text: &str) -> Option<String> {
     .then_some(name)
 }
 
-/// The rules a new password meets. No symbol rules: length is what helps.
-fn password_problem(password: &str, username: &str) -> Option<&'static str> {
-    if !(SHORTEST..=LONGEST).contains(&password.chars().count()) {
+/// What stops a new password: the owner's rules, or that it gives the username away. A symbol is
+/// anything that is not a letter or a number, a space too. The page's script checks the same.
+fn password_problem(password: &str, username: &str, rules: &PasswordRules) -> Option<&'static str> {
+    let length = password.chars().count();
+    let has = |is: fn(char) -> bool| password.chars().any(is);
+    if length > LONGEST || length < usize::try_from(rules.min_length).unwrap_or(LONGEST) {
         Some("password_length")
+    } else if (rules.mixed_case && !(has(char::is_lowercase) && has(char::is_uppercase)))
+        || (rules.number && !has(char::is_numeric))
+        || (rules.symbol && !has(|c| !c.is_alphanumeric()))
+    {
+        Some("password_complexity")
     } else if password.to_lowercase().contains(username) {
         Some("password_has_username")
     } else {
@@ -139,7 +146,10 @@ async fn checked(
     password: String,
 ) -> Result<(String, String), Failure> {
     let name = username(name).ok_or_else(|| bad("bad_username"))?;
-    if let Some(problem) = password_problem(&password, &name) {
+    let rules = db::password_rules(pool)
+        .await
+        .map_err(|error| logged(error, "password rules not read"))?;
+    if let Some(problem) = password_problem(&password, &name, &rules) {
         return Err(bad(problem));
     }
     if db::username_taken(pool, &name, user)
@@ -400,7 +410,12 @@ async fn claim(
 
 #[cfg(test)]
 mod tests {
-    use super::{hash, password_problem, username, verify};
+    use super::{hash, username, verify};
+    use db::PasswordRules;
+
+    fn password_problem(password: &str, username: &str) -> Option<&'static str> {
+        super::password_problem(password, username, &PasswordRules::default())
+    }
 
     #[test]
     fn a_username_is_lower_case_letters_digits_and_three_marks() {
@@ -428,6 +443,32 @@ mod tests {
         assert_eq!(
             password_problem("My name is ADA!", "ada"),
             Some("password_has_username")
+        );
+    }
+
+    #[test]
+    fn the_owners_rules_are_what_a_password_is_held_to() {
+        let rules = PasswordRules {
+            min_length: 8,
+            mixed_case: true,
+            number: true,
+            symbol: true,
+        };
+        let problem = |password| super::password_problem(password, "ada", &rules);
+        assert_eq!(problem("Ab1!xyz"), Some("password_length"));
+        for lacking in ["ab1!wxyz", "AB1!WXYZ", "Abc!wxyz", "Abc1wxyz"] {
+            assert_eq!(problem(lacking), Some("password_complexity"), "{lacking}");
+        }
+        for fine in ["Ab1!wxyz", "Éé1 wxyz"] {
+            assert_eq!(problem(fine), None, "{fine}");
+        }
+        let long = PasswordRules {
+            min_length: 20,
+            ..PasswordRules::default()
+        };
+        assert_eq!(
+            super::password_problem("nineteen characters", "ada", &long),
+            Some("password_length")
         );
     }
 
