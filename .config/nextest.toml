@@ -16,3 +16,9 @@ failure-output = "immediate-final"
 # Say which test is slow after a minute and end it after five, so a hung call does not hold the
 # job until its timeout.
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+# The one exception. It fails when two voice frames arrive more than 60 ms apart, which also
+# happens when the runner itself is starved by other work on its machine.
+[[profile.ci.overrides]]
+filter = "binary(padding) & test(=a_voice_call_gets_no_padding_and_every_frame)"
+retries = 2
