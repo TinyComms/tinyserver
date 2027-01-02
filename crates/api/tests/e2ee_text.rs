@@ -1390,7 +1390,10 @@ async fn of_two_commits_for_one_epoch_one_wins_and_the_others_are_stale() {
         outcomes.sort();
         assert_eq!(outcomes, [StatusCode::NO_CONTENT, StatusCode::CONFLICT], "{first:?} {second:?}");
         let loser = if first.0 == StatusCode::CONFLICT { first } else { second };
-        assert_eq!(loser.1["error"], "stale_epoch");
+        // The winner may land between the server reading the epoch and its proposals, which then are
+        // gone. Both answers tell the client to read the log again.
+        let error = loser.1["error"].as_str();
+        assert!(matches!(error, Some("stale_epoch" | "proposals_changed")), "{error:?}");
 
         // Everyone converges on the winner's commit, and the new device is in.
         for dev in devs.iter_mut() {

@@ -1,12 +1,9 @@
-# The cargo-fuzz targets in fuzz/, built on nightly. Runs in its own workflow so fuzzing never
-# blocks main CI or rapid server deploys.
+# The cargo-fuzz targets in fuzz/, once a night. On every merge they held one of the two runners for
+# eleven minutes.
 
 name: fuzz
 
 on:
-  push:
-    branches: [main]
-    paths-ignore: ["docs/**", "**/*.md"]
   schedule:
     - cron: "23 7 * * *"
   workflow_dispatch:
@@ -26,7 +23,7 @@ jobs:
     runs-on: [self-hosted, linux, x64, tinycomms, tinyserver]
     timeout-minutes: 60
     env:
-      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 300 || 30 }}
+      FUZZ_SECONDS: 300
     steps:
       - uses: actions/checkout@v5
 

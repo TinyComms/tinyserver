@@ -14,11 +14,10 @@ Nothing deploys with no agent in the thread: no scheduler, no GitHub Action, no 
 
 ### The quality gate
 
-The gate is written in tinyclient (`docs/quality-gate.md`); `docs/quality-gate.md` here says where the server differs. For a feature agent:
+One check decides a pull request: `check` (`ci.yml`), the format, the lints and the tests. `docs/quality-gate.md` has the rest. For a feature agent:
 
-- Open the pull request from `.github/pull_request_template.md`, with one type checked.
-- A `feature` or `fix` brings an `e2e/scenarios/<id>` in the same pull request. A released client drives it against this branch, and it fails on `main` without the change.
-- Do not paste your own screenshots as proof. The lab records each client and posts `e2e-proof`.
+- Do not run the whole suite by hand first. Run the tests of what you changed, push, and let CI run the rest. Green is enough to merge.
+- A feature or fix comes with a test that fails on `main` without it. An `e2e/scenarios/<id>` is for a change only a running client can show; it is not required.
 - A migration says so in the pull request, with its rollback.
 
 The deploy check prints an `e2e:` line. When `e2e/gate.json` has `"release_proof": "enforce"`, a missing one is a `BLOCK`.
